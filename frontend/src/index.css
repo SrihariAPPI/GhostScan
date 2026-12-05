@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #090d14;
+    color: #e8eef5;
+    font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #263344 #090d14;
+  }
+}
+
+.gs-panel {
+  @apply bg-[#141E2B] border border-[#263344] rounded;
+}
+
+.gs-surface {
+  @apply bg-[#101722] border border-[#263344] rounded;
+}
+
+.gs-input {
+  @apply w-full bg-[#090D14] border border-[#263344] rounded px-3 py-1.5 text-sm text-[#E8EEF5] placeholder-[#93A4B8]/60 focus:outline-none focus:border-[#3985FF];
+}
+
+.gs-btn-primary {
+  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-[#3985FF] text-white hover:bg-[#2F75E6] disabled:opacity-45 disabled:cursor-not-allowed transition-colors;
+}
+
+.gs-btn-secondary {
+  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-[#101722] border border-[#263344] text-[#E8EEF5] hover:border-[#3985FF]/60 hover:bg-[#141E2B] disabled:opacity-45 disabled:cursor-not-allowed transition-colors;
+}
+
+.gs-btn-danger {
+  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-[#EF4444]/15 border border-[#EF4444]/40 text-[#EF4444] hover:bg-[#EF4444]/25 disabled:opacity-45 disabled:cursor-not-allowed transition-colors;
+}

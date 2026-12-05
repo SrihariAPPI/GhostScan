@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Campus Wi-Fi Guest Access</title>
+</head>
+<body>
+  <main>
+    <h1>Campus Wi-Fi Guest Access</h1>
+    <p>Accept the acceptable use policy to enable guest internet access.</p>
+    <form action="/accept" method="POST">
+      <div>
+        <label for="voucher_code">Visitor Access Code (Optional)</label>
+        <input id="voucher_code" name="voucher_code" type="text" placeholder="Enter visitor code if provided" />
+      </div>
+      <div>
+        <input id="terms_accepted" name="terms_accepted" type="checkbox" required />
+        <label for="terms_accepted">I agree to the Campus Acceptable Use Policy</label>
+      </div>
+      <button type="submit">Continue to Network</button>
+    </form>
+  </main>
+</body>
+</html>

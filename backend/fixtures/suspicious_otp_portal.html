@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Campus Wi-Fi Verification Required</title>
+</head>
+<body>
+  <main>
+    <h1>Urgent: Verify Your Campus Account to Stay Connected</h1>
+    <p>Your wireless session will expire unless you re-verify immediately.</p>
+    <form action="/verify-session" method="POST">
+      <div>
+        <label for="mobile_num">Mobile Phone Number</label>
+        <input id="mobile_num" name="mobile_number" type="tel" placeholder="+1 555 0100" />
+      </div>
+      <div>
+        <label for="acct_pwd">Email / Campus Account Password</label>
+        <input id="acct_pwd" name="account_password" type="password" autocomplete="current-password" />
+      </div>
+      <div>
+        <label for="otp_code">Enter 6-digit SMS OTP</label>
+        <input id="otp_code" name="otp_code" type="text" inputmode="numeric" autocomplete="one-time-code" />
+      </div>
+      <button type="submit">Verify Now</button>
+    </form>
+  </main>
+</body>
+</html>
