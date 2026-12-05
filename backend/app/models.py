@@ -16,6 +16,15 @@ ConnectionStatus = Literal[
     "error",
 ]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]
+OperatingMode = Literal["laptop_only", "microcontroller"]
+AdapterStatusState = Literal[
+    "available",
+    "scanning",
+    "unavailable",
+    "permission_denied",
+    "unsupported",
+    "error",
+]
 
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 
@@ -230,7 +239,9 @@ class WifiScanSnapshot(BaseModel):
     duration_ms: int
     ap_count: int
     networks: list[WifiObservation] = Field(default_factory=list)
-    source: Literal["hardware", "demo"] = "hardware"
+    source: Literal["hardware", "laptop", "demo"] = "hardware"
+    source_mode: Optional[Literal["laptop_only", "microcontroller", "demo"]] = None
+    source_device: Optional[str] = None
 
 
 class BleAdvertisementObservation(BaseModel):
@@ -445,3 +456,155 @@ class PortalAssessment(BaseModel):
     analysis_mode: Literal["live_http", "offline_html", "blocked"]
     blocked_reason: Optional[str] = None
     truncated: bool = False
+
+
+class NormalizedObservation(BaseModel):
+    """Unified passive wireless observation shared across Laptop-Only and Microcontroller modes."""
+
+    observation_id: str
+    timestamp: str
+    source_mode: Literal["laptop_only", "microcontroller", "demo"]
+    source_device: str
+    observation_type: Literal["wifi", "ble"]
+    ssid_or_name: Optional[str] = None
+    bssid_or_address: Optional[str] = None
+    rssi: Optional[int] = None
+    channel: Optional[int] = None
+    security_type: Optional[str] = None
+    service_uuids: Optional[list[str]] = None
+    manufacturer_data: Optional[dict[str, Any]] = None
+
+
+class AdapterStatus(BaseModel):
+    """Availability and diagnostic status of a laptop wireless adapter."""
+
+    adapter: str
+    available: bool
+    status: AdapterStatusState
+    detail: Optional[str] = None
+    error: Optional[str] = None
+    last_checked_at: Optional[str] = None
+
+
+class ModeStatusSnapshot(BaseModel):
+    """Authoritative runtime status across Operating Modes and all hardware/adapter sources."""
+
+    operating_mode: OperatingMode
+    deployment_mode: Literal["local", "cloud"]
+    active_source: str
+    scanning_active: bool
+    last_successful_scan_at: Optional[str] = None
+    laptop_wifi: AdapterStatus
+    laptop_ble: AdapterStatus
+    esp32_wifi: DeviceConnectionState
+    esp32_c6_ble: DeviceConnectionState
+    remote_agent_connected: bool = False
+    remote_agent_last_seen_at: Optional[str] = None
+    errors: list[str] = Field(default_factory=list)
+
+
+class BleIngestRequest(BaseModel):
+    """Payload forwarded by the local hardware agent for cloud BLE ingest."""
+
+    summary: BleScanSummary
+    operating_mode: Optional[OperatingMode] = None
+    source_device: Optional[str] = None
+
+
+class AgentStatusIngest(BaseModel):
+    """Heartbeat and adapter status forwarded by a remote/local hardware agent."""
+
+    operating_mode: OperatingMode
+    scanning_active: bool = False
+    active_source: Optional[str] = None
+    last_successful_scan_at: Optional[str] = None
+    laptop_wifi: Optional[AdapterStatus] = None
+    laptop_ble: Optional[AdapterStatus] = None
+    esp32_wifi: Optional[DeviceConnectionState] = None
+    esp32_c6_ble: Optional[DeviceConnectionState] = None
+    errors: list[str] = Field(default_factory=list)
+    reported_at: Optional[str] = None
+
+
+def wifi_snapshot_to_normalized(
+    snapshot: WifiScanSnapshot,
+    source_mode: Optional[Literal["laptop_only", "microcontroller", "demo"]] = None,
+    source_device: Optional[str] = None,
+) -> list[NormalizedObservation]:
+    """Convert a WifiScanSnapshot into deduplicated NormalizedObservation records."""
+    resolved_mode: Literal["laptop_only", "microcontroller", "demo"] = (
+        source_mode
+        or snapshot.source_mode
+        or (
+            "demo"
+            if snapshot.source == "demo"
+            else ("laptop_only" if snapshot.source == "laptop" else "microcontroller")
+        )
+    )
+    resolved_device = (
+        source_device
+        or snapshot.source_device
+        or (
+            "demo_simulator"
+            if resolved_mode == "demo"
+            else ("laptop_wifi_adapter" if resolved_mode == "laptop_only" else "esp32_wifi")
+        )
+    )
+
+    dedup: dict[str, WifiObservation] = {}
+    for obs in snapshot.networks:
+        existing = dedup.get(obs.bssid)
+        if existing is None or obs.rssi > existing.rssi:
+            dedup[obs.bssid] = obs
+
+    normalized: list[NormalizedObservation] = []
+    for obs in sorted(dedup.values(), key=lambda item: (-item.rssi, item.ssid.lower(), item.bssid)):
+        normalized.append(
+            NormalizedObservation(
+                observation_id=f"wifi:{resolved_mode}:{obs.scan_id}:{obs.bssid}",
+                timestamp=obs.observed_at,
+                source_mode=resolved_mode,
+                source_device=resolved_device,
+                observation_type="wifi",
+                ssid_or_name=None if obs.hidden or not obs.ssid else obs.ssid,
+                bssid_or_address=obs.bssid,
+                rssi=obs.rssi,
+                channel=obs.channel,
+                security_type=obs.auth,
+                service_uuids=None,
+                manufacturer_data=None,
+            )
+        )
+    return normalized
+
+
+def ble_summary_to_normalized(
+    summary: BleScanSummary,
+    source_mode: Literal["laptop_only", "microcontroller", "demo"] = "microcontroller",
+    source_device: str = "esp32_c6_ble",
+) -> list[NormalizedObservation]:
+    """Convert a BleScanSummary into NormalizedObservation records (respecting nullable fields)."""
+    normalized: list[NormalizedObservation] = []
+    for idx, obs in enumerate(summary.observations):
+        mfg_dict = (
+            {"company_id": obs.manufacturer_id}
+            if obs.manufacturer_id is not None
+            else None
+        )
+        normalized.append(
+            NormalizedObservation(
+                observation_id=f"ble:{source_mode}:{obs.scan_id}:{idx}",
+                timestamp=obs.observed_at,
+                source_mode=source_mode,
+                source_device=source_device,
+                observation_type="ble",
+                ssid_or_name=None,
+                bssid_or_address=None,
+                rssi=obs.rssi,
+                channel=None,
+                security_type=obs.adv_type,
+                service_uuids=list(obs.service_uuids) if obs.service_uuids else None,
+                manufacturer_data=mfg_dict,
+            )
+        )
+    return normalized

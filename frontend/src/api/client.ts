@@ -1,10 +1,14 @@
 import type {
   AssessmentRecord,
+  BleLatestResponse,
   CombinedAssessmentReport,
   DemoScenarioInfo,
   DeviceConnectionState,
   DeviceRole,
   HealthResponse,
+  LatestObservationsResponse,
+  ModeStatusSnapshot,
+  OperatingMode,
   PortalAssessment,
   SafeFixtureInfo,
   SerialPortInfo,
@@ -120,6 +124,48 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: async (): Promise<HealthResponse> =>
     isStandaloneStaticMode() ? standaloneDemo.getHealth() : requestJson<HealthResponse>("/api/health"),
+
+  getModeStatus: async (): Promise<ModeStatusSnapshot> =>
+    withOfflineFallback(
+      () => requestJson<ModeStatusSnapshot>("/api/mode/status"),
+      () => standaloneDemo.getModeStatus(),
+    ),
+
+  switchMode: async (
+    mode: OperatingMode,
+    clear_observations = true,
+  ): Promise<ModeStatusSnapshot> =>
+    withOfflineFallback(
+      () =>
+        requestJson<ModeStatusSnapshot>("/api/mode/switch", {
+          method: "POST",
+          body: JSON.stringify({ mode, clear_observations }),
+        }),
+      () => standaloneDemo.switchMode(mode, clear_observations),
+    ),
+
+  getLatestObservations: async (): Promise<LatestObservationsResponse> =>
+    withOfflineFallback(
+      () => requestJson<LatestObservationsResponse>("/api/observations/latest"),
+      () => standaloneDemo.getLatestObservations(),
+    ),
+
+  getLatestBle: async (): Promise<BleLatestResponse> =>
+    withOfflineFallback(
+      () => requestJson<BleLatestResponse>("/api/ble/latest"),
+      () => standaloneDemo.getLatestBle(),
+    ),
+
+  refreshBleScan: async () =>
+    isStandaloneStaticMode()
+      ? {
+          ok: false,
+          detail: "BLE scanning requires the local Python backend or local hardware agent.",
+        }
+      : requestJson<{ ok: boolean; detail: string; operating_mode?: OperatingMode }>(
+          "/api/ble/scan/refresh",
+          { method: "POST" },
+        ),
 
   listSerialPorts: async (): Promise<SerialPortInfo[]> =>
     isStandaloneStaticMode() ? [] : requestJson<SerialPortInfo[]>("/api/serial/ports"),

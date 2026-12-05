@@ -1,12 +1,16 @@
 import type {
   AssessmentFinding,
   AssessmentRecord,
+  BleLatestResponse,
   CombinedAssessmentReport,
   DemoScenarioInfo,
   DeviceConnectionState,
   DeviceRole,
   FormFieldSummary,
   HealthResponse,
+  LatestObservationsResponse,
+  ModeStatusSnapshot,
+  OperatingMode,
   PortalAssessment,
   PortalFormSummary,
   RiskLevel,
@@ -127,6 +131,7 @@ const DISCONNECTED_DEVICES: Record<DeviceRole, DeviceConnectionState> = {
 };
 
 let currentMode: "live" | "demo" = "live";
+let currentOperatingMode: OperatingMode = "microcontroller";
 let activeScenario: DemoScenarioInfo["id"] | null = null;
 let demoProfiles: TrustedProfile[] = [];
 let currentSnapshot: WifiScanSnapshot | null = null;
@@ -134,6 +139,42 @@ let currentAnalysis: WifiScanAnalysis | null = null;
 let scanHistory: WifiScanSnapshot[] = [];
 let assessmentHistory: AssessmentRecord[] = [];
 let nextAssessmentId = 1;
+
+function buildStandaloneModeStatus(): ModeStatusSnapshot {
+  const staticNote =
+    "Static Vercel preview has no local backend URL; run local backend + hardware_agent.py or enable Demo Mode.";
+  return {
+    operating_mode: currentOperatingMode,
+    deployment_mode: "cloud",
+    active_source:
+      currentOperatingMode === "laptop_only"
+        ? "Standalone Preview (Run local backend for Laptop-Only Mode)"
+        : "Standalone Preview (Run local backend for Microcontroller Mode)",
+    scanning_active: false,
+    last_successful_scan_at: currentSnapshot?.completed_at ?? null,
+    laptop_wifi: {
+      adapter: "wifi",
+      available: false,
+      status: "unsupported",
+      detail: staticNote,
+      error: null,
+      last_checked_at: new Date().toISOString(),
+    },
+    laptop_ble: {
+      adapter: "ble",
+      available: false,
+      status: "unsupported",
+      detail: staticNote,
+      error: null,
+      last_checked_at: new Date().toISOString(),
+    },
+    esp32_wifi: DISCONNECTED_DEVICES.esp32_wifi,
+    esp32_c6_ble: DISCONNECTED_DEVICES.esp32_c6_ble,
+    remote_agent_connected: false,
+    remote_agent_last_seen_at: null,
+    errors: [],
+  };
+}
 
 function loadStoredProfiles(): TrustedProfile[] {
   try {
@@ -746,7 +787,11 @@ function classifyHtmlPortal(
 export const standaloneDemo = {
   getHealth: (): HealthResponse => ({
     status: "ok",
+    deployment_mode: "cloud",
+    hardware_available: false,
     mode: currentMode,
+    operating_mode: currentOperatingMode,
+    mode_status: buildStandaloneModeStatus(),
     active_demo_scenario: activeScenario,
     devices: DISCONNECTED_DEVICES,
     latest_scan_at: currentSnapshot?.completed_at ?? null,
@@ -756,6 +801,58 @@ export const standaloneDemo = {
     scan_history_count: scanHistory.length,
     recent_parse_errors: [],
   }),
+
+  getModeStatus: (): ModeStatusSnapshot => buildStandaloneModeStatus(),
+
+  switchMode: (mode: OperatingMode, clearObservations = true): ModeStatusSnapshot => {
+    currentOperatingMode = mode;
+    if (clearObservations && currentMode === "live") {
+      currentSnapshot = null;
+      currentAnalysis = null;
+    }
+    return buildStandaloneModeStatus();
+  },
+
+  getLatestObservations: (): LatestObservationsResponse => {
+    const status = buildStandaloneModeStatus();
+    const wifiObs = (currentSnapshot?.networks ?? []).map((n, idx) => ({
+      observation_id: `wifi:${currentMode}:${n.scan_id}:${n.bssid}:${idx}`,
+      timestamp: n.observed_at,
+      source_mode: (currentMode === "demo" ? "demo" : currentOperatingMode) as
+        | "laptop_only"
+        | "microcontroller"
+        | "demo",
+      source_device: currentMode === "demo" ? "demo_simulator" : currentOperatingMode,
+      observation_type: "wifi" as const,
+      ssid_or_name: n.hidden ? "<Hidden SSID>" : n.ssid,
+      bssid_or_address: n.bssid,
+      rssi: n.rssi,
+      channel: n.channel,
+      security_type: n.auth,
+      service_uuids: null,
+      manufacturer_data: null,
+    }));
+    return {
+      mode: currentMode,
+      operating_mode: currentOperatingMode,
+      active_source: status.active_source,
+      wifi: wifiObs,
+      ble: [],
+      wifi_count: wifiObs.length,
+      ble_count: 0,
+    };
+  },
+
+  getLatestBle: (): BleLatestResponse => {
+    const status = buildStandaloneModeStatus();
+    return {
+      operating_mode: currentOperatingMode,
+      device: DISCONNECTED_DEVICES.esp32_c6_ble,
+      laptop_ble: status.laptop_ble,
+      summary: null,
+      observations: [],
+    };
+  },
 
   getLatestWifi: (): WifiLatestResponse => ({
     mode: currentMode,

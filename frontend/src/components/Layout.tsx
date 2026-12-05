@@ -2,9 +2,12 @@ import React, { useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Bluetooth,
+  Cpu,
   FlaskConical,
   Globe,
   History,
+  Laptop,
   LayoutDashboard,
   Menu,
   Radio,
@@ -15,16 +18,23 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AdapterStatus,
   DemoScenarioInfo,
   DeviceConnectionState,
   DeviceRole,
+  ModeStatusSnapshot,
   NavPage,
+  OperatingMode,
 } from "../types/ghostscan";
 
 interface LayoutProps {
   activePage: NavPage;
   onNavigate: (page: NavPage) => void;
   mode: "live" | "demo";
+  operatingMode: OperatingMode;
+  modeStatus: ModeStatusSnapshot | null;
+  switchingMode: boolean;
+  onSwitchOperatingMode: (mode: OperatingMode) => void;
   activeScenario: string | null;
   scenarios: DemoScenarioInfo[];
   onEnableDemo: (scenario: DemoScenarioInfo["id"]) => void;
@@ -46,10 +56,22 @@ const NAV_ITEMS: { id: NavPage; label: string; icon: React.ComponentType<{ class
     { id: "settings", label: "Settings", icon: Settings },
   ];
 
+function adapterDotClass(status: AdapterStatus | undefined): string {
+  if (!status) return "bg-[#93A4B8]";
+  if (status.status === "scanning" || status.status === "available") return "bg-[#22C55E]";
+  if (status.status === "permission_denied" || status.status === "error") return "bg-[#EF4444]";
+  if (status.status === "unavailable" || status.status === "unsupported") return "bg-[#F59E0B]";
+  return "bg-[#93A4B8]";
+}
+
 export const Layout: React.FC<LayoutProps> = ({
   activePage,
   onNavigate,
   mode,
+  operatingMode,
+  modeStatus,
+  switchingMode,
+  onSwitchOperatingMode,
   activeScenario,
   scenarios,
   onEnableDemo,
@@ -63,17 +85,25 @@ export const Layout: React.FC<LayoutProps> = ({
 
   const wifiDev = devices.esp32_wifi;
   const bleDev = devices.esp32_c6_ble;
+  const laptopWifi = modeStatus?.laptop_wifi;
+  const laptopBle = modeStatus?.laptop_ble;
 
   const activeTitle = NAV_ITEMS.find((i) => i.id === activePage)?.label ?? "Overview";
 
   const scanStatusLabel =
     mode === "demo"
       ? "Controlled Demo"
-      : wifiDev.status === "connected"
-        ? wifiDev.scanning_enabled === false
-          ? "Scanner Paused"
-          : "Passive Scanning"
-        : "Idle (No Hardware)";
+      : modeStatus?.scanning_active
+        ? "Passive Scanning"
+        : operatingMode === "laptop_only"
+          ? laptopWifi?.available || laptopBle?.available
+            ? "Ready (Press Start Scan)"
+            : "Adapters Unavailable"
+          : wifiDev.status === "connected" || bleDev.status === "connected"
+            ? wifiDev.scanning_enabled === false
+              ? "Scanner Paused"
+              : "ESP32 Connected"
+            : "Idle (No ESP32)";
 
   return (
     <div className="min-h-screen bg-[#090D14] text-[#E8EEF5] flex">
@@ -158,7 +188,7 @@ export const Layout: React.FC<LayoutProps> = ({
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header */}
-        <header className="h-[52px] bg-[#101722] border-b border-[#263344] px-4 flex items-center justify-between gap-3">
+        <header className="min-h-[52px] bg-[#101722] border-b border-[#263344] px-4 py-1.5 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -169,33 +199,101 @@ export const Layout: React.FC<LayoutProps> = ({
               <Menu className="w-5 h-5" />
             </button>
             <h1 className="text-sm font-semibold text-[#E8EEF5] truncate">{activeTitle}</h1>
+
+            {/* Operating Mode Switcher */}
+            <div
+              className="inline-flex items-center rounded bg-[#090D14] border border-[#263344] p-0.5"
+              role="group"
+              aria-label="Operating Mode Switcher"
+            >
+              <button
+                type="button"
+                disabled={switchingMode}
+                onClick={() => onSwitchOperatingMode("laptop_only")}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  operatingMode === "laptop_only"
+                    ? "bg-[#3985FF] text-white"
+                    : "text-[#93A4B8] hover:text-[#E8EEF5]"
+                }`}
+                title="Use built-in Laptop Wi-Fi & Bluetooth adapters (no ESP32 required)"
+              >
+                <Laptop className="w-3 h-3" />
+                <span>LAPTOP ONLY</span>
+              </button>
+              <button
+                type="button"
+                disabled={switchingMode}
+                onClick={() => onSwitchOperatingMode("microcontroller")}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  operatingMode === "microcontroller"
+                    ? "bg-[#3985FF] text-white"
+                    : "text-[#93A4B8] hover:text-[#E8EEF5]"
+                }`}
+                title="Use external ESP32 DevKit V1 (Wi-Fi) and ESP32-C6 (BLE) over USB serial"
+              >
+                <Cpu className="w-3 h-3" />
+                <span>MICROCONTROLLER</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap justify-end">
-            {/* ESP32 Wi-Fi status */}
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono">
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  wifiDev.status === "connected"
-                    ? "bg-[#22C55E]"
-                    : wifiDev.status === "reconnecting"
-                      ? "bg-[#F59E0B]"
-                      : "bg-[#93A4B8]"
-                }`}
-              />
-              <span className="text-[#93A4B8]">ESP32:</span>
-              <span className="text-[#E8EEF5]">
-                {wifiDev.status === "connected" && wifiDev.port ? wifiDev.port : wifiDev.status}
-              </span>
-            </div>
+            {/* Active Mode Adapter / Device Status Pills */}
+            {operatingMode === "laptop_only" ? (
+              <>
+                <div
+                  className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono"
+                  title={laptopWifi?.detail ?? undefined}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${adapterDotClass(laptopWifi)}`} />
+                  <Wifi className="w-3 h-3 text-[#93A4B8]" />
+                  <span className="text-[#93A4B8]">Wi-Fi:</span>
+                  <span className="text-[#E8EEF5]">{laptopWifi?.status ?? "checking"}</span>
+                </div>
+                <div
+                  className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono"
+                  title={laptopBle?.detail ?? undefined}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${adapterDotClass(laptopBle)}`} />
+                  <Bluetooth className="w-3 h-3 text-[#93A4B8]" />
+                  <span className="text-[#93A4B8]">BLE:</span>
+                  <span className="text-[#E8EEF5]">{laptopBle?.status ?? "checking"}</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      wifiDev.status === "connected"
+                        ? "bg-[#22C55E]"
+                        : wifiDev.status === "reconnecting"
+                          ? "bg-[#F59E0B]"
+                          : "bg-[#93A4B8]"
+                    }`}
+                  />
+                  <span className="text-[#93A4B8]">ESP32:</span>
+                  <span className="text-[#E8EEF5]">
+                    {wifiDev.status === "connected" && wifiDev.port
+                      ? wifiDev.port
+                      : wifiDev.status}
+                  </span>
+                </div>
 
-            {/* Optional ESP32-C6 BLE status */}
-            {bleDev.status !== "disconnected" && (
-              <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#3985FF]" />
-                <span className="text-[#93A4B8]">C6-BLE:</span>
-                <span className="text-[#E8EEF5]">{bleDev.port ?? bleDev.status}</span>
-              </div>
+                <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#090D14] border border-[#263344] text-[11px] font-mono">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      bleDev.status === "connected"
+                        ? "bg-[#3985FF]"
+                        : bleDev.status === "reconnecting"
+                          ? "bg-[#F59E0B]"
+                          : "bg-[#93A4B8]"
+                    }`}
+                  />
+                  <span className="text-[#93A4B8]">C6-BLE:</span>
+                  <span className="text-[#E8EEF5]">{bleDev.port ?? bleDev.status}</span>
+                </div>
+              </>
             )}
 
             {/* Backend & WebSocket status */}
@@ -235,6 +333,29 @@ export const Layout: React.FC<LayoutProps> = ({
             )}
           </div>
         </header>
+
+        {/* Cloud Deployment Local Agent Notice */}
+        {mode === "live" &&
+          modeStatus?.deployment_mode === "cloud" &&
+          !modeStatus.remote_agent_connected && (
+            <div className="bg-[#141E2B] border-b border-[#263344] border-l-4 border-l-[#3985FF] px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-[#93A4B8]">
+                <span className="font-semibold text-[#E8EEF5]">Cloud API Mode:</span>{" "}
+                Browser/cloud servers cannot read local Wi-Fi, Bluetooth, or COM ports directly. Run{" "}
+                <code className="text-[#E8EEF5] font-mono">
+                  python backend/hardware_agent.py --mode {operatingMode}
+                </code>{" "}
+                on your laptop (or enable Demo Mode).
+              </div>
+              <button
+                type="button"
+                className="text-[#3985FF] hover:underline font-mono text-[11px]"
+                onClick={() => onNavigate("settings")}
+              >
+                Agent Setup →
+              </button>
+            </div>
+          )}
 
         {/* Explicit Demo Mode Banner */}
         {mode === "demo" && (

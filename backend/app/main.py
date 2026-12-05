@@ -21,11 +21,19 @@ from .demo_scenarios import (
     list_safe_fixtures,
     load_safe_fixture_html,
 )
+from .laptop_ble_scanner import LaptopBleScanner
+from .laptop_wifi_scanner import LaptopWifiScanner
+from .mode_manager import ModeManager
 from .models import (
+    AgentStatusIngest,
     AssessmentRecord,
+    BleIngestRequest,
     BleScanSummary,
     DeviceConnectionState,
     DeviceRole,
+    ModeStatusSnapshot,
+    NormalizedObservation,
+    OperatingMode,
     PortalAssessment,
     SerialPortInfo,
     TrustedProfile,
@@ -33,6 +41,7 @@ from .models import (
     WifiNetworkAssessment,
     WifiScanAnalysis,
     WifiScanSnapshot,
+    wifi_snapshot_to_normalized,
 )
 from .portal_analyzer import PortalAnalyzer
 from .risk_engine import RiskEngine
@@ -87,8 +96,22 @@ class AssessmentRunRequest(BaseModel):
     save_to_history: bool = True
 
 
+def _resolve_operating_mode(explicit: Optional[OperatingMode]) -> OperatingMode:
+    if explicit in ("laptop_only", "microcontroller"):
+        return explicit
+    env_mode = os.environ.get("GHOSTSCAN_OPERATING_MODE", "").strip().lower()
+    if env_mode in ("laptop_only", "microcontroller"):
+        return env_mode  # type: ignore[return-value]
+    return "microcontroller"
+
+
 class DemoEnableRequest(BaseModel):
     scenario: Literal["trusted", "lookalike_wifi", "suspicious_portal"]
+
+
+class ModeSwitchRequest(BaseModel):
+    mode: OperatingMode
+    clear_observations: bool = True
 
 
 class WebSocketHub:
@@ -145,9 +168,12 @@ class AppRuntimeState:
         self.latest_snapshot: Optional[WifiScanSnapshot] = None
         self.latest_analysis: Optional[WifiScanAnalysis] = None
         self.latest_ble_summary: Optional[BleScanSummary] = None
+        self.latest_wifi_observations: list[NormalizedObservation] = []
+        self.latest_ble_observations: list[NormalizedObservation] = []
         self.latest_portal_assessment: Optional[PortalAssessment] = None
         self.latest_combined_report: Optional[dict[str, Any]] = None
         self.recent_parse_errors: deque[dict[str, Any]] = deque(maxlen=20)
+        self.mode_manager: Optional[ModeManager] = None
 
         self.ws_hub = WebSocketHub()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -157,11 +183,25 @@ class AppRuntimeState:
             return self.demo_profiles
         return self.storage.list_trusted_profiles()
 
+    def clear_live_observations(self) -> None:
+        if self.mode == "live":
+            self.latest_snapshot = None
+            self.latest_analysis = None
+            self.latest_ble_summary = None
+            self.latest_combined_report = None
+        self.latest_wifi_observations = []
+        self.latest_ble_observations = []
+
     def build_state_sync_payload(self) -> dict[str, Any]:
+        mode_status = self.mode_manager.get_status() if self.mode_manager else None
         return {
             "event": "state_sync",
             "data": {
                 "mode": self.mode,
+                "operating_mode": (
+                    mode_status.operating_mode if mode_status else "microcontroller"
+                ),
+                "mode_status": mode_status.model_dump() if mode_status else None,
                 "active_demo_scenario": self.active_demo_scenario,
                 "devices": {
                     role: state.model_dump()
@@ -176,6 +216,10 @@ class AppRuntimeState:
                 "latest_ble_summary": (
                     self.latest_ble_summary.model_dump() if self.latest_ble_summary else None
                 ),
+                "latest_observations": {
+                    "wifi": [o.model_dump() for o in self.latest_wifi_observations],
+                    "ble": [o.model_dump() for o in self.latest_ble_observations],
+                },
                 "latest_portal_assessment": (
                     self.latest_portal_assessment.model_dump()
                     if self.latest_portal_assessment
@@ -200,9 +244,16 @@ def create_app(
     admin_token: Optional[str] = None,
     deployment_mode: Optional[Literal["local", "cloud"]] = None,
     cors_origins: Optional[list[str]] = None,
+    laptop_wifi_scanner: Optional[LaptopWifiScanner] = None,
+    laptop_ble_scanner: Optional[LaptopBleScanner] = None,
+    default_operating_mode: Optional[OperatingMode] = None,
+    wifi_scan_interval: float = 4.0,
+    ble_scan_interval: float = 5.0,
+    ble_scan_duration: float = 3.0,
 ) -> FastAPI:
     """Create and wire the FastAPI GhostScan application."""
     resolved_mode = _resolve_deployment_mode(deployment_mode)
+    resolved_operating_mode = _resolve_operating_mode(default_operating_mode)
     env_db_path = os.environ.get("GHOSTSCAN_DB_PATH", "").strip()
     store: StorageBackend = (
         storage
@@ -230,12 +281,94 @@ def create_app(
         owns_serial=(serial_manager is None),
     )
 
+    async def _ingest_wifi_async(
+        snapshot: WifiScanSnapshot,
+        normalized: list[NormalizedObservation],
+    ) -> None:
+        if runtime.mode != "live":
+            return
+        runtime.storage.save_scan_snapshot(snapshot)
+        analysis = runtime.wifi_analyzer.analyze_snapshot(
+            snapshot,
+            runtime.storage.list_trusted_profiles(),
+        )
+        runtime.latest_snapshot = snapshot
+        runtime.latest_analysis = analysis
+        runtime.latest_wifi_observations = normalized
+        if runtime.mode_manager is not None:
+            runtime.mode_manager.mark_scan_activity(snapshot.completed_at)
+        await runtime.ws_hub.broadcast(
+            {
+                "event": "wifi_scan_update",
+                "data": {
+                    "mode": runtime.mode,
+                    "operating_mode": (
+                        runtime.mode_manager.operating_mode
+                        if runtime.mode_manager
+                        else resolved_operating_mode
+                    ),
+                    "snapshot": snapshot.model_dump(),
+                    "analysis": analysis.model_dump(),
+                    "observations": [o.model_dump() for o in normalized],
+                },
+            }
+        )
+
+    async def _ingest_ble_async(
+        summary: BleScanSummary,
+        normalized: list[NormalizedObservation],
+    ) -> None:
+        runtime.latest_ble_summary = summary
+        runtime.latest_ble_observations = normalized
+        if runtime.mode_manager is not None:
+            runtime.mode_manager.mark_scan_activity(summary.completed_at)
+        await runtime.ws_hub.broadcast(
+            {
+                "event": "ble_scan_update",
+                "data": {
+                    **summary.model_dump(),
+                    "operating_mode": (
+                        runtime.mode_manager.operating_mode
+                        if runtime.mode_manager
+                        else resolved_operating_mode
+                    ),
+                    "observations": [o.model_dump() for o in normalized],
+                },
+            }
+        )
+
+    async def _broadcast_mode_state(snapshot: ModeStatusSnapshot) -> None:
+        await runtime.ws_hub.broadcast(
+            {"event": "mode_state", "data": snapshot.model_dump()}
+        )
+
+    mode_mgr = ModeManager(
+        initial_mode=resolved_operating_mode,
+        deployment_mode=resolved_mode,
+        serial_manager=serial_mgr,
+        laptop_wifi_scanner=laptop_wifi_scanner,
+        laptop_ble_scanner=laptop_ble_scanner,
+        on_wifi_snapshot=_ingest_wifi_async,
+        on_ble_summary=_ingest_ble_async,
+        on_mode_state_changed=_broadcast_mode_state,
+        on_clear_observations=runtime.clear_live_observations,
+        wifi_scan_interval=wifi_scan_interval,
+        ble_scan_interval=ble_scan_interval,
+        ble_scan_duration=ble_scan_duration,
+    )
+    runtime.mode_manager = mode_mgr
+
     def _schedule_broadcast(payload: dict[str, Any]) -> None:
         loop = runtime.event_loop
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(
                 lambda: asyncio.create_task(runtime.ws_hub.broadcast(payload))
             )
+
+    def _schedule_coro(coro_factory: Any) -> None:
+        loop = runtime.event_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(coro_factory()))
 
     def _on_serial_event(event: dict[str, Any]) -> None:
         evt_name = event.get("event")
@@ -244,6 +377,9 @@ def create_app(
 
         if evt_name == "connection_state":
             _schedule_broadcast({"event": "connection_state", "role": role, "data": data})
+            _schedule_broadcast(
+                {"event": "mode_state", "data": mode_mgr.get_status().model_dump()}
+            )
             return
 
         if evt_name == "parse_error":
@@ -252,32 +388,45 @@ def create_app(
             return
 
         if evt_name == "wifi_scan_snapshot" and isinstance(data, dict):
-            if runtime.mode != "live":
+            if runtime.mode != "live" or mode_mgr.operating_mode != "microcontroller":
                 return
-            snapshot = WifiScanSnapshot.model_validate(data)
-            runtime.storage.save_scan_snapshot(snapshot)
-            analysis = runtime.wifi_analyzer.analyze_snapshot(
-                snapshot,
-                runtime.storage.list_trusted_profiles(),
-            )
-            runtime.latest_snapshot = snapshot
-            runtime.latest_analysis = analysis
-            _schedule_broadcast(
-                {
-                    "event": "wifi_scan_update",
-                    "data": {
-                        "mode": runtime.mode,
-                        "snapshot": snapshot.model_dump(),
-                        "analysis": analysis.model_dump(),
-                    },
+            snapshot = WifiScanSnapshot.model_validate(data).model_copy(
+                update={
+                    "source": "hardware",
+                    "source_mode": "microcontroller",
+                    "source_device": "esp32_wifi",
                 }
             )
+            normalized = mode_mgr.normalize_wifi(
+                snapshot, mode="microcontroller", source_device="esp32_wifi"
+            )
+            mode_mgr.mark_scan_activity(snapshot.completed_at)
+            if runtime.event_loop is not None and runtime.event_loop.is_running():
+                _schedule_coro(lambda: _ingest_wifi_async(snapshot, normalized))
+            else:
+                runtime.storage.save_scan_snapshot(snapshot)
+                analysis = runtime.wifi_analyzer.analyze_snapshot(
+                    snapshot,
+                    runtime.storage.list_trusted_profiles(),
+                )
+                runtime.latest_snapshot = snapshot
+                runtime.latest_analysis = analysis
+                runtime.latest_wifi_observations = normalized
             return
 
         if evt_name == "ble_scan_summary" and isinstance(data, dict):
+            if mode_mgr.operating_mode != "microcontroller":
+                return
             summary = BleScanSummary.model_validate(data)
-            runtime.latest_ble_summary = summary
-            _schedule_broadcast({"event": "ble_scan_update", "data": summary.model_dump()})
+            normalized = mode_mgr.normalize_ble(
+                summary, mode="microcontroller", source_device="esp32_c6_ble"
+            )
+            mode_mgr.mark_scan_activity(summary.completed_at)
+            if runtime.event_loop is not None and runtime.event_loop.is_running():
+                _schedule_coro(lambda: _ingest_ble_async(summary, normalized))
+            else:
+                runtime.latest_ble_summary = summary
+                runtime.latest_ble_observations = normalized
             return
 
         if evt_name == "protocol_message" and isinstance(data, dict):
@@ -290,9 +439,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         runtime.event_loop = asyncio.get_running_loop()
+        if runtime.deployment_mode == "local":
+            await mode_mgr.probe_hardware()
         try:
             yield
         finally:
+            await mode_mgr.shutdown()
             runtime.event_loop = None
             serial_mgr.remove_listener(_on_serial_event)
             if runtime.owns_serial:
@@ -390,6 +542,7 @@ def create_app(
             role: state.model_dump()
             for role, state in runtime.serial_manager.get_all_states().items()
         }
+        mode_status = mode_mgr.get_status()
         return {
             "status": "ok",
             "deployment_mode": runtime.deployment_mode,
@@ -397,6 +550,8 @@ def create_app(
             "storage_backend": "sqlite",
             "storage_ephemeral": runtime.deployment_mode == "cloud",
             "mode": runtime.mode,
+            "operating_mode": mode_status.operating_mode,
+            "mode_status": mode_status.model_dump(),
             "active_demo_scenario": runtime.active_demo_scenario,
             "devices": devices,
             "latest_scan_at": (
@@ -406,6 +561,41 @@ def create_app(
             "assessment_count": len(runtime.storage.list_assessments(limit=500)),
             "scan_history_count": len(runtime.storage.list_scan_history(limit=500)),
             "recent_parse_errors": list(runtime.recent_parse_errors),
+        }
+
+    # ------------------------------------------------------------------
+    # Dual Operating Mode Coordination & Unified Observations
+    # ------------------------------------------------------------------
+
+    @app.get("/api/mode/status", response_model=ModeStatusSnapshot)
+    def get_mode_status() -> ModeStatusSnapshot:
+        return mode_mgr.get_status()
+
+    @app.post(
+        "/api/mode/switch",
+        response_model=ModeStatusSnapshot,
+        dependencies=[Depends(_require_hardware_access)],
+    )
+    async def switch_operating_mode(req: ModeSwitchRequest) -> ModeStatusSnapshot:
+        snapshot = await mode_mgr.switch_mode(
+            req.mode,
+            clear_observations=req.clear_observations,
+        )
+        if req.clear_observations and runtime.mode == "live":
+            await runtime.ws_hub.broadcast(runtime.build_state_sync_payload())
+        return snapshot
+
+    @app.get("/api/observations/latest")
+    def get_latest_observations() -> dict[str, Any]:
+        status = mode_mgr.get_status()
+        return {
+            "mode": runtime.mode,
+            "operating_mode": status.operating_mode,
+            "active_source": status.active_source,
+            "wifi": [o.model_dump() for o in runtime.latest_wifi_observations],
+            "ble": [o.model_dump() for o in runtime.latest_ble_observations],
+            "wifi_count": len(runtime.latest_wifi_observations),
+            "ble_count": len(runtime.latest_ble_observations),
         }
 
     # ------------------------------------------------------------------
@@ -428,6 +618,11 @@ def create_app(
         dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
     def connect_serial(req: SerialConnectRequest) -> DeviceConnectionState:
+        if mode_mgr.operating_mode != "microcontroller":
+            raise HTTPException(
+                status_code=409,
+                detail="Switch to Microcontroller Mode before connecting ESP32 serial hardware.",
+            )
         try:
             return runtime.serial_manager.connect(req.role, req.port, baudrate=req.baudrate)
         except ValueError as exc:
@@ -454,16 +649,30 @@ def create_app(
             return {
                 "ok": False,
                 "mode": "live",
-                "detail": "Cloud deployment cannot scan local wireless hardware. Run GhostScan locally or enable Demo Mode.",
+                "operating_mode": mode_mgr.operating_mode,
+                "detail": "Cloud deployment cannot scan local wireless hardware. Run hardware_agent.py locally or enable Demo Mode.",
             }
-        sent = runtime.serial_manager.start_wifi_scan()
-        if not sent:
+        try:
+            status = await mode_mgr.start_scanning()
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "mode": "live",
-                "detail": "ESP32 Wi-Fi scanner is not connected.",
+                "operating_mode": mode_mgr.operating_mode,
+                "detail": str(exc),
+                "mode_status": mode_mgr.get_status().model_dump(),
             }
-        return {"ok": True, "mode": "live", "detail": "START command transmitted to ESP32."}
+        return {
+            "ok": True,
+            "mode": "live",
+            "operating_mode": status.operating_mode,
+            "detail": (
+                "Laptop Wi-Fi + Bluetooth passive scanning started."
+                if status.operating_mode == "laptop_only"
+                else "START command transmitted to connected ESP32 hardware."
+            ),
+            "mode_status": status.model_dump(),
+        }
 
     @app.post("/api/wifi/scan/stop", dependencies=[Depends(_require_hardware_access)])
     async def stop_wifi_scan() -> dict[str, Any]:
@@ -473,16 +682,31 @@ def create_app(
             return {
                 "ok": False,
                 "mode": "live",
-                "detail": "Cloud deployment has no local ESP32 hardware attached.",
+                "operating_mode": mode_mgr.operating_mode,
+                "detail": "Cloud deployment has no local wireless hardware attached.",
             }
-        sent = runtime.serial_manager.stop_wifi_scan()
-        if not sent:
+        was_micro = mode_mgr.operating_mode == "microcontroller"
+        wifi_connected = runtime.serial_manager.get_state("esp32_wifi").status == "connected"
+        status = await mode_mgr.stop_scanning()
+        if was_micro and not wifi_connected:
             return {
                 "ok": False,
                 "mode": "live",
+                "operating_mode": status.operating_mode,
                 "detail": "ESP32 Wi-Fi scanner is not connected.",
+                "mode_status": status.model_dump(),
             }
-        return {"ok": True, "mode": "live", "detail": "STOP command transmitted to ESP32."}
+        return {
+            "ok": True,
+            "mode": "live",
+            "operating_mode": status.operating_mode,
+            "detail": (
+                "Laptop passive scanning stopped."
+                if status.operating_mode == "laptop_only"
+                else "STOP command transmitted to ESP32."
+            ),
+            "mode_status": status.model_dump(),
+        }
 
     @app.post("/api/wifi/scan/refresh", dependencies=[Depends(_require_hardware_access)])
     async def refresh_wifi_scan() -> dict[str, Any]:
@@ -512,23 +736,44 @@ def create_app(
             return {
                 "ok": False,
                 "mode": "live",
-                "detail": "Cloud deployment cannot scan local wireless hardware. Run GhostScan locally or enable Demo Mode.",
+                "operating_mode": mode_mgr.operating_mode,
+                "detail": "Cloud deployment cannot scan local wireless hardware. Run hardware_agent.py locally or enable Demo Mode.",
             }
 
-        sent = runtime.serial_manager.trigger_wifi_scan()
-        if not sent:
+        try:
+            res = await mode_mgr.refresh_wifi_once()
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "mode": "live",
-                "detail": "ESP32 Wi-Fi scanner is not connected.",
+                "operating_mode": mode_mgr.operating_mode,
+                "detail": str(exc),
             }
-        return {"ok": True, "mode": "live", "detail": "SCAN command transmitted to ESP32."}
+
+        if mode_mgr.operating_mode == "laptop_only":
+            adapter_status = res.get("adapter_status") or {}
+            return {
+                "ok": bool(res.get("triggered")),
+                "mode": "live",
+                "operating_mode": "laptop_only",
+                "detail": adapter_status.get("error")
+                or adapter_status.get("detail")
+                or "Laptop Wi-Fi scan completed.",
+                "adapter_status": adapter_status,
+            }
+
+        return {"ok": True, "mode": "live", "operating_mode": "microcontroller", "detail": "SCAN command transmitted to ESP32."}
 
     @app.post(
         "/api/wifi/scan/interval",
         dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
     def set_scan_interval(req: ScanIntervalRequest) -> dict[str, Any]:
+        if mode_mgr.operating_mode != "microcontroller":
+            raise HTTPException(
+                status_code=409,
+                detail="Scan interval command applies only in Microcontroller Mode.",
+            )
         sent = runtime.serial_manager.set_wifi_scan_interval(req.interval_ms)
         if not sent:
             return {
@@ -546,9 +791,11 @@ def create_app(
     def get_latest_wifi() -> dict[str, Any]:
         return {
             "mode": runtime.mode,
+            "operating_mode": mode_mgr.operating_mode,
             "active_demo_scenario": runtime.active_demo_scenario,
             "snapshot": runtime.latest_snapshot.model_dump() if runtime.latest_snapshot else None,
             "analysis": runtime.latest_analysis.model_dump() if runtime.latest_analysis else None,
+            "observations": [o.model_dump() for o in runtime.latest_wifi_observations],
         }
 
     @app.post(
@@ -556,53 +803,111 @@ def create_app(
         dependencies=[Depends(_require_hardware_access)],
     )
     async def ingest_hardware_wifi_snapshot(snapshot: WifiScanSnapshot) -> dict[str, Any]:
-        """Protected endpoint allowing an authenticated local hardware agent to push real ESP32 scans."""
-        normalized = snapshot.model_copy(update={"source": "hardware"})
-        runtime.storage.save_scan_snapshot(normalized)
-        analysis = runtime.wifi_analyzer.analyze_snapshot(
-            normalized,
-            runtime.storage.list_trusted_profiles(),
+        """Protected endpoint allowing an authenticated local hardware agent to push real Wi-Fi scans."""
+        resolved_source: Literal["hardware", "laptop", "demo"] = (
+            "laptop" if snapshot.source == "laptop" else "hardware"
+        )
+        inferred_mode: OperatingMode = (
+            "laptop_only"
+            if (snapshot.source_mode == "laptop_only" or resolved_source == "laptop")
+            else "microcontroller"
+        )
+        resolved_device = snapshot.source_device or (
+            "laptop_wifi_adapter" if inferred_mode == "laptop_only" else "esp32_wifi"
+        )
+        normalized_snapshot = snapshot.model_copy(
+            update={
+                "source": resolved_source,
+                "source_mode": inferred_mode,
+                "source_device": resolved_device,
+            }
+        )
+        normalized_obs = mode_mgr.normalize_wifi(
+            normalized_snapshot,
+            mode=inferred_mode,
+            source_device=resolved_device,
         )
         if runtime.mode == "live":
-            runtime.latest_snapshot = normalized
-            runtime.latest_analysis = analysis
-            await runtime.ws_hub.broadcast(
-                {
-                    "event": "wifi_scan_update",
-                    "data": {
-                        "mode": runtime.mode,
-                        "snapshot": normalized.model_dump(),
-                        "analysis": analysis.model_dump(),
-                    },
-                }
+            await _ingest_wifi_async(normalized_snapshot, normalized_obs)
+            analysis = runtime.latest_analysis
+        else:
+            runtime.storage.save_scan_snapshot(normalized_snapshot)
+            analysis = runtime.wifi_analyzer.analyze_snapshot(
+                normalized_snapshot,
+                runtime.storage.list_trusted_profiles(),
             )
         return {
             "ok": True,
-            "scan_id": normalized.scan_id,
-            "ap_count": normalized.ap_count,
-            "risk_counts": analysis.risk_counts,
+            "scan_id": normalized_snapshot.scan_id,
+            "ap_count": normalized_snapshot.ap_count,
+            "operating_mode": inferred_mode,
+            "risk_counts": analysis.risk_counts if analysis else {},
         }
 
+    @app.post(
+        "/api/hardware/ingest/ble",
+        dependencies=[Depends(_require_hardware_access)],
+    )
+    async def ingest_hardware_ble_summary(payload: BleIngestRequest) -> dict[str, Any]:
+        """Protected endpoint allowing an authenticated local hardware agent to push BLE observations."""
+        inferred_mode: OperatingMode = payload.operating_mode or mode_mgr.operating_mode
+        resolved_device = payload.source_device or (
+            "laptop_ble_adapter" if inferred_mode == "laptop_only" else "esp32_c6_ble"
+        )
+        normalized_obs = mode_mgr.normalize_ble(
+            payload.summary,
+            mode=inferred_mode,
+            source_device=resolved_device,
+        )
+        await _ingest_ble_async(payload.summary, normalized_obs)
+        return {
+            "ok": True,
+            "scan_id": payload.summary.scan_id,
+            "adv_count": payload.summary.adv_count,
+            "operating_mode": inferred_mode,
+        }
+
+    @app.post(
+        "/api/hardware/ingest/status",
+        response_model=ModeStatusSnapshot,
+        dependencies=[Depends(_require_hardware_access)],
+    )
+    async def ingest_hardware_agent_status(payload: AgentStatusIngest) -> ModeStatusSnapshot:
+        """Protected heartbeat endpoint reporting local hardware agent adapter & microcontroller status."""
+        return await mode_mgr.apply_remote_agent_status(payload)
+
     # ------------------------------------------------------------------
-    # Optional ESP32-C6 BLE Observation Control & Telemetry
+    # BLE Observation Control & Telemetry (Laptop-Only or ESP32-C6)
     # ------------------------------------------------------------------
 
     @app.get("/api/ble/latest")
     def get_latest_ble() -> dict[str, Any]:
+        status = mode_mgr.get_status()
         return {
-            "device": runtime.serial_manager.get_state("esp32_c6_ble").model_dump(),
+            "operating_mode": status.operating_mode,
+            "device": status.esp32_c6_ble.model_dump(),
+            "laptop_ble": status.laptop_ble.model_dump(),
             "summary": (
                 runtime.latest_ble_summary.model_dump()
                 if runtime.latest_ble_summary
                 else None
             ),
+            "observations": [o.model_dump() for o in runtime.latest_ble_observations],
         }
 
     @app.post(
         "/api/ble/scan/start",
         dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
-    def start_ble_scan() -> dict[str, Any]:
+    async def start_ble_scan() -> dict[str, Any]:
+        if mode_mgr.operating_mode == "laptop_only":
+            status = await mode_mgr.start_scanning()
+            return {
+                "ok": True,
+                "operating_mode": "laptop_only",
+                "detail": "Laptop Bluetooth + Wi-Fi passive scanning started.",
+                "mode_status": status.model_dump(),
+            }
         sent = runtime.serial_manager.start_ble_scan()
         if not sent:
             return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
@@ -612,7 +917,15 @@ def create_app(
         "/api/ble/scan/stop",
         dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
-    def stop_ble_scan() -> dict[str, Any]:
+    async def stop_ble_scan() -> dict[str, Any]:
+        if mode_mgr.operating_mode == "laptop_only":
+            status = await mode_mgr.stop_scanning()
+            return {
+                "ok": True,
+                "operating_mode": "laptop_only",
+                "detail": "Laptop Bluetooth + Wi-Fi passive scanning stopped.",
+                "mode_status": status.model_dump(),
+            }
         sent = runtime.serial_manager.stop_ble_scan()
         if not sent:
             return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
@@ -622,7 +935,18 @@ def create_app(
         "/api/ble/scan/refresh",
         dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
-    def refresh_ble_scan() -> dict[str, Any]:
+    async def refresh_ble_scan() -> dict[str, Any]:
+        if mode_mgr.operating_mode == "laptop_only":
+            res = await mode_mgr.refresh_ble_once()
+            adapter_status = res.get("adapter_status") or {}
+            return {
+                "ok": bool(res.get("triggered")),
+                "operating_mode": "laptop_only",
+                "detail": adapter_status.get("error")
+                or adapter_status.get("detail")
+                or "Laptop BLE scan completed.",
+                "adapter_status": adapter_status,
+            }
         sent = runtime.serial_manager.trigger_ble_scan()
         if not sent:
             return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
@@ -840,6 +1164,11 @@ def create_app(
         runtime.demo_profiles = profiles
         runtime.latest_snapshot = snapshot
         runtime.latest_analysis = runtime.wifi_analyzer.analyze_snapshot(snapshot, profiles)
+        runtime.latest_wifi_observations = wifi_snapshot_to_normalized(
+            snapshot, source_mode="demo", source_device="demo_simulator"
+        )
+        runtime.latest_ble_summary = None
+        runtime.latest_ble_observations = []
         runtime.storage.save_scan_snapshot(snapshot)
 
         # Also evaluate the scenario's controlled portal fixture so Overview/Portal has immediate context
@@ -866,15 +1195,25 @@ def create_app(
         runtime.mode = "live"
         runtime.active_demo_scenario = None
         runtime.demo_profiles = []
-        hw_snapshot = runtime.serial_manager.get_latest_wifi_snapshot()
+        hw_snapshot = (
+            runtime.serial_manager.get_latest_wifi_snapshot()
+            if mode_mgr.operating_mode == "microcontroller"
+            else None
+        )
         runtime.latest_snapshot = hw_snapshot
         if hw_snapshot is not None:
             runtime.latest_analysis = runtime.wifi_analyzer.analyze_snapshot(
                 hw_snapshot,
                 runtime.storage.list_trusted_profiles(),
             )
+            runtime.latest_wifi_observations = mode_mgr.normalize_wifi(
+                hw_snapshot, mode="microcontroller", source_device="esp32_wifi"
+            )
         else:
             runtime.latest_analysis = None
+            runtime.latest_wifi_observations = []
+        runtime.latest_ble_summary = None
+        runtime.latest_ble_observations = []
         runtime.latest_portal_assessment = None
         runtime.latest_combined_report = None
 

@@ -1,17 +1,38 @@
 import React, { useState } from "react";
-import { Cpu, FlaskConical, Plug, RefreshCw, Unplug } from "lucide-react";
+import {
+  Bluetooth,
+  Cpu,
+  FlaskConical,
+  Laptop,
+  Plug,
+  RefreshCw,
+  Terminal,
+  Unplug,
+  Wifi,
+} from "lucide-react";
 import type {
   DemoScenarioInfo,
   DeviceConnectionState,
   DeviceRole,
+  ModeStatusSnapshot,
+  OperatingMode,
   SerialPortInfo,
 } from "../types/ghostscan";
-import { api, getSessionAdminToken, setSessionAdminToken } from "../api/client";
+import {
+  api,
+  getConfiguredApiBaseUrl,
+  getSessionAdminToken,
+  setSessionAdminToken,
+} from "../api/client";
 
 interface SettingsPageProps {
   ports: SerialPortInfo[];
   devices: Record<DeviceRole, DeviceConnectionState>;
   mode: "live" | "demo";
+  operatingMode: OperatingMode;
+  modeStatus: ModeStatusSnapshot | null;
+  switchingMode: boolean;
+  onSwitchOperatingMode: (mode: OperatingMode) => Promise<void>;
   activeScenario: string | null;
   scenarios: DemoScenarioInfo[];
   onRefreshPorts: () => Promise<void>;
@@ -24,6 +45,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   ports,
   devices,
   mode,
+  operatingMode,
+  modeStatus,
+  switchingMode,
+  onSwitchOperatingMode,
   activeScenario,
   scenarios,
   onRefreshPorts,
@@ -42,6 +67,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const wifiDev = devices.esp32_wifi;
   const bleDev = devices.esp32_c6_ble;
+  const apiUrlHint = getConfiguredApiBaseUrl() || "http://127.0.0.1:8000";
 
   const handleConnect = async (role: DeviceRole, port: string) => {
     setErrorMessage(null);
@@ -88,13 +114,106 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Operating Mode Selection & Hardware Diagnostics */}
+      <div className="gs-panel p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263344] pb-2.5">
+          <div className="flex items-center gap-2">
+            <Laptop className="w-4 h-4 text-[#3985FF]" />
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#93A4B8]">
+              Operating Mode &amp; Adapter Diagnostics
+            </h2>
+          </div>
+          <span className="text-[11px] font-mono text-[#93A4B8]">
+            Active Source: <strong className="text-[#E8EEF5]">{modeStatus?.active_source ?? "—"}</strong>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <button
+            type="button"
+            disabled={switchingMode}
+            onClick={() => void onSwitchOperatingMode("laptop_only")}
+            className={`text-left gs-surface p-3.5 border transition-colors ${
+              operatingMode === "laptop_only"
+                ? "border-[#3985FF] bg-[#3985FF]/10"
+                : "border-[#263344] hover:border-[#3985FF]/50"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#E8EEF5] flex items-center gap-1.5">
+                <Laptop className="w-3.5 h-3.5 text-[#3985FF]" />
+                Mode A — Laptop-Only Mode
+              </span>
+              <span className="text-[11px] font-mono uppercase text-[#93A4B8]">
+                {operatingMode === "laptop_only" ? "Selected" : "Select"}
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs text-[#93A4B8] leading-relaxed">
+              Uses the laptop&apos;s built-in Wi-Fi adapter (Windows WLAN / netsh) and built-in
+              Bluetooth adapter (Bleak). No ESP32 hardware required.
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] font-mono text-[#93A4B8]">
+              <div className="flex items-center gap-1">
+                <Wifi className="w-3 h-3 text-[#3985FF]" />
+                <span>Wi-Fi: {modeStatus?.laptop_wifi.status ?? "unknown"}</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <Bluetooth className="w-3 h-3 text-[#3985FF]" />
+                <span>BLE: {modeStatus?.laptop_ble.status ?? "unknown"}</span>
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={switchingMode}
+            onClick={() => void onSwitchOperatingMode("microcontroller")}
+            className={`text-left gs-surface p-3.5 border transition-colors ${
+              operatingMode === "microcontroller"
+                ? "border-[#3985FF] bg-[#3985FF]/10"
+                : "border-[#263344] hover:border-[#3985FF]/50"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#E8EEF5] flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-[#3985FF]" />
+                Mode B — Microcontroller Mode
+              </span>
+              <span className="text-[11px] font-mono uppercase text-[#93A4B8]">
+                {operatingMode === "microcontroller" ? "Selected" : "Select"}
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs text-[#93A4B8] leading-relaxed">
+              Uses external ESP32 DevKit V1 (Wi-Fi) and ESP32-C6 DevKitM-1 (BLE) connected via
+              independent 115200-baud USB serial channels.
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] font-mono text-[#93A4B8]">
+              <span>ESP32 Wi-Fi: {wifiDev.status}</span>
+              <span>ESP32-C6 BLE: {bleDev.status}</span>
+            </div>
+          </button>
+        </div>
+
+        {modeStatus && (
+          <div className="gs-surface p-3 space-y-1.5 text-[11px] font-mono text-[#93A4B8]">
+            <div>
+              Deployment: <span className="text-[#E8EEF5] uppercase">{modeStatus.deployment_mode}</span>{" "}
+              | Scan Loop: <span className="text-[#E8EEF5]">{modeStatus.scanning_active ? "ACTIVE" : "PAUSED (Press Start Scan manually)"}</span>
+              {modeStatus.remote_agent_connected ? " | Remote Hardware Agent: CONNECTED" : ""}
+            </div>
+            <div>Laptop Wi-Fi Detail: {modeStatus.laptop_wifi.error ?? modeStatus.laptop_wifi.detail ?? "—"}</div>
+            <div>Laptop BLE Detail: {modeStatus.laptop_ble.error ?? modeStatus.laptop_ble.detail ?? "—"}</div>
+          </div>
+        )}
+      </div>
+
       {/* Serial Port Discovery */}
       <div className="gs-panel p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263344] pb-2.5">
           <div className="flex items-center gap-2">
             <Cpu className="w-4 h-4 text-[#3985FF]" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[#93A4B8]">
-              USB Serial Hardware Configuration (115200 Baud)
+              USB Serial Hardware Configuration (115200 Baud — Microcontroller Mode)
             </h2>
           </div>
           <button
@@ -153,7 +272,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {wifiDev.status === "disconnected" ? (
                 <button
                   type="button"
-                  className="gs-btn-primary shrink-0"
+                  disabled={operatingMode !== "microcontroller"}
+                  title={
+                    operatingMode !== "microcontroller"
+                      ? "Switch to Microcontroller Mode above to connect serial devices"
+                      : undefined
+                  }
+                  className="gs-btn-primary shrink-0 disabled:opacity-50"
                   onClick={() => handleConnect("esp32_wifi", wifiPort)}
                 >
                   <Plug className="w-3.5 h-3.5" />
@@ -220,7 +345,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {bleDev.status === "disconnected" ? (
                 <button
                   type="button"
-                  className="gs-btn-secondary shrink-0"
+                  disabled={operatingMode !== "microcontroller"}
+                  title={
+                    operatingMode !== "microcontroller"
+                      ? "Switch to Microcontroller Mode above to connect serial devices"
+                      : undefined
+                  }
+                  className="gs-btn-secondary shrink-0 disabled:opacity-50"
                   onClick={() => handleConnect("esp32_c6_ble", blePort)}
                 >
                   <Plug className="w-3.5 h-3.5" />
@@ -282,6 +413,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {errorMessage}
           </div>
         )}
+      </div>
+
+      {/* Local Hardware Agent Bridge (for Cloud Deployment) */}
+      <div className="gs-panel p-4 space-y-2.5">
+        <div className="flex items-center gap-2 border-b border-[#263344] pb-2">
+          <Terminal className="w-4 h-4 text-[#3985FF]" />
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-[#93A4B8]">
+            Local Hardware Agent CLI (For Cloud Render Deployment)
+          </h2>
+        </div>
+        <p className="text-xs text-[#93A4B8]">
+          Set <code className="text-[#E8EEF5] font-mono">GHOSTSCAN_ADMIN_TOKEN</code> in your local
+          terminal (never in browser <code className="text-[#E8EEF5] font-mono">VITE_*</code> vars)
+          and launch the bridge in your chosen mode:
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] font-mono">
+          <div className="gs-surface p-2.5 space-y-1">
+            <div className="text-[#E8EEF5]">Laptop-Only Bridge:</div>
+            <div className="text-[#93A4B8] break-all">
+              python backend/hardware_agent.py --mode laptop_only --api-url {apiUrlHint}
+            </div>
+          </div>
+          <div className="gs-surface p-2.5 space-y-1">
+            <div className="text-[#E8EEF5]">Microcontroller Bridge:</div>
+            <div className="text-[#93A4B8] break-all">
+              python backend/hardware_agent.py --mode microcontroller --wifi-port COM4 --ble-port COM7 --api-url {apiUrlHint}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Controlled Demo Mode Panel */}

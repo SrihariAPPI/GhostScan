@@ -1,5 +1,15 @@
 export type DeviceRole = "esp32_wifi" | "esp32_c6_ble";
 
+export type OperatingMode = "laptop_only" | "microcontroller";
+
+export type AdapterStatusState =
+  | "available"
+  | "scanning"
+  | "unavailable"
+  | "permission_denied"
+  | "unsupported"
+  | "error";
+
 export type ConnectionStatus =
   | "disconnected"
   | "connecting"
@@ -59,9 +69,92 @@ export interface ParseErrorEntry {
   raw_line: string;
 }
 
+export interface AdapterStatus {
+  adapter: string;
+  available: boolean;
+  status: AdapterStatusState;
+  detail: string | null;
+  error: string | null;
+  last_checked_at: string | null;
+}
+
+export interface ModeStatusSnapshot {
+  operating_mode: OperatingMode;
+  deployment_mode: "local" | "cloud";
+  active_source: string;
+  scanning_active: boolean;
+  last_successful_scan_at: string | null;
+  laptop_wifi: AdapterStatus;
+  laptop_ble: AdapterStatus;
+  esp32_wifi: DeviceConnectionState;
+  esp32_c6_ble: DeviceConnectionState;
+  remote_agent_connected?: boolean;
+  remote_agent_last_seen_at?: string | null;
+  errors: string[];
+}
+
+export interface NormalizedObservation {
+  observation_id: string;
+  timestamp: string;
+  source_mode: "laptop_only" | "microcontroller" | "demo";
+  source_device: string;
+  observation_type: "wifi" | "ble";
+  ssid_or_name: string | null;
+  bssid_or_address: string | null;
+  rssi: number | null;
+  channel: number | null;
+  security_type: string | null;
+  service_uuids: string[] | null;
+  manufacturer_data: Record<string, unknown> | null;
+}
+
+export interface LatestObservationsResponse {
+  mode: "live" | "demo";
+  operating_mode: OperatingMode;
+  active_source: string;
+  wifi: NormalizedObservation[];
+  ble: NormalizedObservation[];
+  wifi_count: number;
+  ble_count: number;
+}
+
+export interface BleAdvertisementObservation {
+  rssi: number;
+  adv_type: string;
+  service_uuids: string[];
+  manufacturer_id: string | null;
+  observed_at: string;
+  scan_id: number;
+}
+
+export interface BleScanSummary {
+  scan_id: number;
+  started_at: string;
+  completed_at: string;
+  duration_ms: number;
+  adv_count: number;
+  manufacturer_counts: Record<string, number>;
+  service_uuid_counts: Record<string, number>;
+  rssi_min: number | null;
+  rssi_max: number | null;
+  observations: BleAdvertisementObservation[];
+}
+
+export interface BleLatestResponse {
+  operating_mode: OperatingMode;
+  device: DeviceConnectionState;
+  laptop_ble: AdapterStatus;
+  summary: BleScanSummary | null;
+  observations: NormalizedObservation[];
+}
+
 export interface HealthResponse {
   status: string;
+  deployment_mode?: "local" | "cloud";
+  hardware_available?: boolean;
   mode: "live" | "demo";
+  operating_mode?: OperatingMode;
+  mode_status?: ModeStatusSnapshot;
   active_demo_scenario: string | null;
   devices: Record<DeviceRole, DeviceConnectionState>;
   latest_scan_at: string | null;
@@ -89,7 +182,9 @@ export interface WifiScanSnapshot {
   duration_ms: number;
   ap_count: number;
   networks: WifiObservation[];
-  source: "hardware" | "demo";
+  source: "hardware" | "laptop" | "demo";
+  source_mode?: "laptop_only" | "microcontroller" | "demo" | null;
+  source_device?: string | null;
 }
 
 export interface AssessmentFinding {
