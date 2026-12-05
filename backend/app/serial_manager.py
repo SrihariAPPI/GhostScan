@@ -16,6 +16,11 @@ from serial import SerialException
 from .models import (
     PROTOCOL_ADAPTER,
     AckMessage,
+    BleAdvMessage,
+    BleAdvertisementObservation,
+    BleScanEndMessage,
+    BleScanStartMessage,
+    BleScanSummary,
     BootMessage,
     DeviceConnectionState,
     DeviceRole,
@@ -173,6 +178,101 @@ class WifiScanAssembler:
         return None
 
 
+class BleScanAssembler:
+    """Assembles passive BLE advertisement streams into non-tracking scan summaries."""
+
+    def __init__(self) -> None:
+        self._active_scan_id: Optional[int] = None
+        self._started_at: Optional[str] = None
+        self._observations: list[BleAdvertisementObservation] = []
+        self.incomplete_scans_dropped: int = 0
+
+    def reset(self) -> None:
+        """Clear any in-progress BLE scan buffer."""
+        self._active_scan_id = None
+        self._started_at = None
+        self._observations.clear()
+
+    def handle_message(
+        self,
+        msg: ProtocolMessage,
+        observed_at: Optional[str] = None,
+    ) -> Optional[BleScanSummary]:
+        """Process a BLE protocol message and return a BleScanSummary when scan completes."""
+        ts = observed_at or utc_now_iso()
+
+        if isinstance(msg, BleScanStartMessage):
+            if self._active_scan_id is not None:
+                self.incomplete_scans_dropped += 1
+            self._active_scan_id = msg.scan_id
+            self._started_at = ts
+            self._observations = []
+            return None
+
+        if isinstance(msg, BleAdvMessage):
+            scan_id = msg.scan_id or self._active_scan_id or 1
+            if self._active_scan_id != scan_id:
+                if self._active_scan_id is not None:
+                    self.incomplete_scans_dropped += 1
+                self._active_scan_id = scan_id
+                self._started_at = ts
+                self._observations = []
+
+            self._observations.append(
+                BleAdvertisementObservation(
+                    rssi=msg.rssi,
+                    adv_type=msg.adv_type,
+                    service_uuids=list(msg.service_uuids),
+                    manufacturer_id=msg.manufacturer_id,
+                    observed_at=ts,
+                    scan_id=scan_id,
+                )
+            )
+            return None
+
+        if isinstance(msg, BleScanEndMessage):
+            if self._active_scan_id != msg.scan_id:
+                if self._active_scan_id is not None:
+                    self.incomplete_scans_dropped += 1
+                started_at = ts
+                observations: list[BleAdvertisementObservation] = []
+            else:
+                started_at = self._started_at or ts
+                observations = sorted(self._observations, key=lambda item: -item.rssi)
+
+            mfg_counts: dict[str, int] = {}
+            uuid_counts: dict[str, int] = {}
+            for item in observations:
+                if item.manufacturer_id:
+                    mfg_counts[item.manufacturer_id] = mfg_counts.get(item.manufacturer_id, 0) + 1
+                for uuid_str in item.service_uuids:
+                    uuid_counts[uuid_str] = uuid_counts.get(uuid_str, 0) + 1
+
+            rssi_values = [item.rssi for item in observations]
+            self.reset()
+            return BleScanSummary(
+                scan_id=msg.scan_id,
+                started_at=started_at,
+                completed_at=ts,
+                duration_ms=msg.duration_ms,
+                adv_count=len(observations) if observations else msg.adv_count,
+                manufacturer_counts=mfg_counts,
+                service_uuid_counts=uuid_counts,
+                rssi_min=min(rssi_values) if rssi_values else None,
+                rssi_max=max(rssi_values) if rssi_values else None,
+                observations=observations,
+            )
+
+        if isinstance(msg, ErrorMessage) and msg.code in ("BLE_SCAN_FAILED", "BLE_NOT_INITIALIZED"):
+            if msg.scan_id is None or msg.scan_id == self._active_scan_id:
+                if self._active_scan_id is not None:
+                    self.incomplete_scans_dropped += 1
+                self.reset()
+            return None
+
+        return None
+
+
 class SerialDeviceWorker:
     """Dedicated background reader/writer for a single serial microcontroller role."""
 
@@ -199,7 +299,9 @@ class SerialDeviceWorker:
         self._serial_conn: Any = None
         self._state = DeviceConnectionState(role=role)
         self._assembler = WifiScanAssembler() if role == "esp32_wifi" else None
+        self._ble_assembler = BleScanAssembler() if role == "esp32_c6_ble" else None
         self._latest_wifi_snapshot: Optional[WifiScanSnapshot] = None
+        self._latest_ble_summary: Optional[BleScanSummary] = None
 
     def get_state(self) -> DeviceConnectionState:
         with self._lock:
@@ -210,6 +312,12 @@ class SerialDeviceWorker:
             if self._latest_wifi_snapshot is None:
                 return None
             return self._latest_wifi_snapshot.model_copy(deep=True)
+
+    def get_latest_ble_summary(self) -> Optional[BleScanSummary]:
+        with self._lock:
+            if self._latest_ble_summary is None:
+                return None
+            return self._latest_ble_summary.model_copy(deep=True)
 
     def start(self, port: str, baudrate: int = 115200) -> DeviceConnectionState:
         """Start (or restart) the background serial worker on the given port."""
@@ -229,6 +337,8 @@ class SerialDeviceWorker:
             )
             if self._assembler is not None:
                 self._assembler.reset()
+            if self._ble_assembler is not None:
+                self._ble_assembler.reset()
             snapshot = self._state.model_copy()
 
         self._emit("connection_state", snapshot.model_dump())
@@ -387,6 +497,7 @@ class SerialDeviceWorker:
     def _handle_valid_message(self, msg: ProtocolMessage) -> None:
         now_iso = utc_now_iso()
         completed_snapshot: Optional[WifiScanSnapshot] = None
+        completed_ble: Optional[BleScanSummary] = None
 
         with self._lock:
             self._state.messages_received += 1
@@ -409,9 +520,16 @@ class SerialDeviceWorker:
                 if completed_snapshot is not None:
                     self._latest_wifi_snapshot = completed_snapshot
 
+            if self._ble_assembler is not None:
+                completed_ble = self._ble_assembler.handle_message(msg, observed_at=now_iso)
+                if completed_ble is not None:
+                    self._latest_ble_summary = completed_ble
+
         self._emit("protocol_message", msg.model_dump(by_alias=True))
         if completed_snapshot is not None:
             self._emit("wifi_scan_snapshot", completed_snapshot.model_dump())
+        if completed_ble is not None:
+            self._emit("ble_scan_summary", completed_ble.model_dump())
 
 
 class SerialManager:
@@ -533,6 +651,22 @@ class SerialManager:
             )
         return self.send_command("esp32_wifi", f"INTERVAL:{interval_ms}")
 
+    def start_ble_scan(self) -> bool:
+        return self.send_command("esp32_c6_ble", "START")
+
+    def stop_ble_scan(self) -> bool:
+        return self.send_command("esp32_c6_ble", "STOP")
+
+    def trigger_ble_scan(self) -> bool:
+        return self.send_command("esp32_c6_ble", "SCAN")
+
+    def set_ble_scan_interval(self, interval_ms: int) -> bool:
+        if not (3000 <= interval_ms <= MAX_SCAN_INTERVAL_MS):
+            raise ValueError(
+                f"BLE interval_ms must be between 3000 and {MAX_SCAN_INTERVAL_MS}"
+            )
+        return self.send_command("esp32_c6_ble", f"INTERVAL:{interval_ms}")
+
     def request_status(self, role: DeviceRole = "esp32_wifi") -> bool:
         return self.send_command(role, "STATUS")
 
@@ -550,3 +684,6 @@ class SerialManager:
 
     def get_latest_wifi_snapshot(self) -> Optional[WifiScanSnapshot]:
         return self._workers["esp32_wifi"].get_latest_wifi_snapshot()
+
+    def get_latest_ble_summary(self) -> Optional[BleScanSummary]:
+        return self._workers["esp32_c6_ble"].get_latest_ble_summary()

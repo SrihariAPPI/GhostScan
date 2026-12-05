@@ -122,16 +122,36 @@ class ErrorMessage(_ProtocolBase):
     scan_id: Optional[int] = Field(default=None, ge=0)
 
 
+class BleScanStartMessage(_ProtocolBase):
+    """Bracket start message for a passive BLE scan cycle (ESP32-C6)."""
+
+    device: Literal["esp32_c6_ble"]
+    type: Literal["ble_scan_start"]
+    scan_id: int = Field(ge=1)
+    passive: bool
+
+
 class BleAdvMessage(_ProtocolBase):
-    """Reserved Phase 7 passive BLE advertisement metadata (non-tracking)."""
+    """Passive BLE advertisement metadata (non-tracking, no MAC or personal IDs)."""
 
     device: Literal["esp32_c6_ble"]
     type: Literal["ble_adv"]
+    scan_id: Optional[int] = Field(default=None, ge=1)
     rssi: int = Field(ge=-127, le=0)
     adv_type: str = "UNKNOWN"
     service_uuids: list[str] = Field(default_factory=list)
     manufacturer_id: Optional[str] = None
     local_name: Optional[str] = None
+
+
+class BleScanEndMessage(_ProtocolBase):
+    """Bracket end message summarizing a completed passive BLE scan cycle."""
+
+    device: Literal["esp32_c6_ble"]
+    type: Literal["ble_scan_end"]
+    scan_id: int = Field(ge=1)
+    adv_count: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
 
 
 ProtocolMessage = Annotated[
@@ -144,7 +164,9 @@ ProtocolMessage = Annotated[
         AckMessage,
         PongMessage,
         ErrorMessage,
+        BleScanStartMessage,
         BleAdvMessage,
+        BleScanEndMessage,
     ],
     Field(discriminator="type"),
 ]
@@ -209,6 +231,32 @@ class WifiScanSnapshot(BaseModel):
     ap_count: int
     networks: list[WifiObservation] = Field(default_factory=list)
     source: Literal["hardware", "demo"] = "hardware"
+
+
+class BleAdvertisementObservation(BaseModel):
+    """Non-tracking passive BLE advertisement metadata (omits MACs and personal names)."""
+
+    rssi: int
+    adv_type: str
+    service_uuids: list[str] = Field(default_factory=list)
+    manufacturer_id: Optional[str] = None
+    observed_at: str
+    scan_id: int
+
+
+class BleScanSummary(BaseModel):
+    """Aggregate summary of a passive BLE scan cycle from ESP32-C6."""
+
+    scan_id: int
+    started_at: str
+    completed_at: str
+    duration_ms: int
+    adv_count: int
+    manufacturer_counts: dict[str, int] = Field(default_factory=dict)
+    service_uuid_counts: dict[str, int] = Field(default_factory=dict)
+    rssi_min: Optional[int] = None
+    rssi_max: Optional[int] = None
+    observations: list[BleAdvertisementObservation] = Field(default_factory=list)
 
 
 class TrustedProfileCreate(BaseModel):

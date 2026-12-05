@@ -23,10 +23,10 @@ from .demo_scenarios import (
 )
 from .models import (
     AssessmentRecord,
+    BleScanSummary,
     DeviceConnectionState,
     DeviceRole,
     PortalAssessment,
-    RiskLevel,
     SerialPortInfo,
     TrustedProfile,
     TrustedProfileCreate,
@@ -35,23 +35,14 @@ from .models import (
     WifiScanSnapshot,
 )
 from .portal_analyzer import PortalAnalyzer
+from .risk_engine import RiskEngine
 from .serial_manager import SerialManager
 from .storage import GhostScanStorage
-from .wifi_analyzer import VERIFICATION_LABELS, WifiAnalyzer
+from .wifi_analyzer import WifiAnalyzer
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _deduplicate_preserve_order(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    output: list[str] = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            output.append(item)
-    return output
 
 
 class SerialConnectRequest(BaseModel):
@@ -122,6 +113,7 @@ class AppRuntimeState:
         serial_manager: SerialManager,
         wifi_analyzer: WifiAnalyzer,
         portal_analyzer: PortalAnalyzer,
+        risk_engine: RiskEngine,
         owns_storage: bool,
         owns_serial: bool,
     ) -> None:
@@ -129,6 +121,7 @@ class AppRuntimeState:
         self.serial_manager = serial_manager
         self.wifi_analyzer = wifi_analyzer
         self.portal_analyzer = portal_analyzer
+        self.risk_engine = risk_engine
         self.owns_storage = owns_storage
         self.owns_serial = owns_serial
 
@@ -138,6 +131,7 @@ class AppRuntimeState:
 
         self.latest_snapshot: Optional[WifiScanSnapshot] = None
         self.latest_analysis: Optional[WifiScanAnalysis] = None
+        self.latest_ble_summary: Optional[BleScanSummary] = None
         self.latest_portal_assessment: Optional[PortalAssessment] = None
         self.latest_combined_report: Optional[dict[str, Any]] = None
         self.recent_parse_errors: deque[dict[str, Any]] = deque(maxlen=20)
@@ -166,6 +160,9 @@ class AppRuntimeState:
                 "latest_analysis": (
                     self.latest_analysis.model_dump() if self.latest_analysis else None
                 ),
+                "latest_ble_summary": (
+                    self.latest_ble_summary.model_dump() if self.latest_ble_summary else None
+                ),
                 "latest_portal_assessment": (
                     self.latest_portal_assessment.model_dump()
                     if self.latest_portal_assessment
@@ -181,117 +178,6 @@ class AppRuntimeState:
                 self.latest_snapshot,
                 self.active_profiles(),
             )
-
-
-def _synthesize_combined_report(
-    network_assessment: Optional[WifiNetworkAssessment],
-    portal_assessment: Optional[PortalAssessment],
-) -> dict[str, Any]:
-    """Combine network and portal assessments into a 3-section explainable report."""
-    triggering_evidence: list[dict[str, Any]] = []
-    missing_evidence: list[str] = []
-    recommended_actions: list[str] = []
-
-    if network_assessment is not None:
-        for finding in network_assessment.findings:
-            if finding.severity in ("MEDIUM", "HIGH"):
-                triggering_evidence.append(
-                    {
-                        "source": "network",
-                        "code": finding.code,
-                        "severity": finding.severity,
-                        "title": finding.title,
-                        "description": finding.description,
-                    }
-                )
-        missing_evidence.extend(network_assessment.missing_evidence)
-        recommended_actions.extend(network_assessment.recommended_actions)
-    else:
-        missing_evidence.append("No Wi-Fi network observation was selected for this assessment.")
-
-    if portal_assessment is not None:
-        for finding in portal_assessment.findings:
-            if finding.severity in ("MEDIUM", "HIGH"):
-                triggering_evidence.append(
-                    {
-                        "source": "portal",
-                        "code": finding.code,
-                        "severity": finding.severity,
-                        "title": finding.title,
-                        "description": finding.description,
-                    }
-                )
-        missing_evidence.extend(portal_assessment.missing_evidence)
-        recommended_actions.extend(portal_assessment.recommended_actions)
-    else:
-        missing_evidence.append("No captive portal URL or HTML sample was assessed.")
-
-    levels = [
-        item.risk_level
-        for item in (network_assessment, portal_assessment)
-        if item is not None
-    ]
-
-    if not levels or all(lvl == "UNKNOWN" for lvl in levels):
-        overall_risk: RiskLevel = "UNKNOWN"
-        verification_label = VERIFICATION_LABELS["insufficient_evidence"]
-        confidence = "LOW"
-        summary = "Insufficient evidence to classify overall risk; provide network or portal evidence."
-    elif "HIGH" in levels:
-        overall_risk = "HIGH"
-        verification_label = VERIFICATION_LABELS["warning_indicators_detected"]
-        confidence = "HIGH"
-        summary = (
-            f"Multiple or high-impact warning indicators ({len(triggering_evidence)} total) "
-            "require attention before trusting this network or portal."
-        )
-    elif "MEDIUM" in levels:
-        overall_risk = "MEDIUM"
-        verification_label = VERIFICATION_LABELS["warning_indicators_detected"]
-        confidence = "MEDIUM"
-        summary = (
-            f"Warning indicators detected ({len(triggering_evidence)} total) require user "
-            "verification prior to login."
-        )
-    else:
-        overall_risk = "LOW"
-        if (
-            (network_assessment and network_assessment.verification_status == "verified_against_reference")
-            or (portal_assessment and portal_assessment.verification_status == "verified_against_reference")
-        ):
-            verification_label = VERIFICATION_LABELS["verified_against_reference"]
-            confidence = "HIGH" if (network_assessment and portal_assessment) else "MEDIUM"
-            summary = "No warning indicators were detected, and evaluated attributes match configured references."
-        else:
-            verification_label = VERIFICATION_LABELS["unverified"]
-            confidence = "LOW"
-            summary = (
-                "No selected warning indicators were identified, though one or more attributes "
-                "remain unverified against trusted references."
-            )
-
-    return {
-        "generated_at": _utc_now_iso(),
-        "network_assessment": (
-            network_assessment.model_dump() if network_assessment is not None else None
-        ),
-        "portal_assessment": (
-            portal_assessment.model_dump() if portal_assessment is not None else None
-        ),
-        "overall_assessment": {
-            "risk_level": overall_risk,
-            "verification_label": verification_label,
-            "confidence": confidence,
-            "summary": summary,
-            "triggering_evidence": triggering_evidence,
-            "missing_evidence": _deduplicate_preserve_order(missing_evidence),
-            "recommended_actions": _deduplicate_preserve_order(recommended_actions),
-            "disclaimer": (
-                "Risk indicators highlight observable anomalies or missing verification and do not "
-                "prove a malicious attack."
-            ),
-        },
-    }
 
 
 def create_app(
@@ -310,6 +196,7 @@ def create_app(
     serial_mgr = serial_manager if serial_manager is not None else SerialManager()
     portal_ana = portal_analyzer if portal_analyzer is not None else PortalAnalyzer()
     wifi_ana = WifiAnalyzer()
+    risk_eng = RiskEngine()
     configured_token = (
         admin_token
         if admin_token is not None
@@ -321,6 +208,7 @@ def create_app(
         serial_manager=serial_mgr,
         wifi_analyzer=wifi_ana,
         portal_analyzer=portal_ana,
+        risk_engine=risk_eng,
         owns_storage=(storage is None),
         owns_serial=(serial_manager is None),
     )
@@ -367,6 +255,12 @@ def create_app(
                     },
                 }
             )
+            return
+
+        if evt_name == "ble_scan_summary" and isinstance(data, dict):
+            summary = BleScanSummary.model_validate(data)
+            runtime.latest_ble_summary = summary
+            _schedule_broadcast({"event": "ble_scan_update", "data": summary.model_dump()})
             return
 
         if evt_name == "protocol_message" and isinstance(data, dict):
@@ -583,6 +477,42 @@ def create_app(
         }
 
     # ------------------------------------------------------------------
+    # Optional ESP32-C6 BLE Observation Control & Telemetry
+    # ------------------------------------------------------------------
+
+    @app.get("/api/ble/latest")
+    def get_latest_ble() -> dict[str, Any]:
+        return {
+            "device": runtime.serial_manager.get_state("esp32_c6_ble").model_dump(),
+            "summary": (
+                runtime.latest_ble_summary.model_dump()
+                if runtime.latest_ble_summary
+                else None
+            ),
+        }
+
+    @app.post("/api/ble/scan/start", dependencies=[Depends(_require_hardware_access)])
+    def start_ble_scan() -> dict[str, Any]:
+        sent = runtime.serial_manager.start_ble_scan()
+        if not sent:
+            return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
+        return {"ok": True, "detail": "START command transmitted to ESP32-C6."}
+
+    @app.post("/api/ble/scan/stop", dependencies=[Depends(_require_hardware_access)])
+    def stop_ble_scan() -> dict[str, Any]:
+        sent = runtime.serial_manager.stop_ble_scan()
+        if not sent:
+            return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
+        return {"ok": True, "detail": "STOP command transmitted to ESP32-C6."}
+
+    @app.post("/api/ble/scan/refresh", dependencies=[Depends(_require_hardware_access)])
+    def refresh_ble_scan() -> dict[str, Any]:
+        sent = runtime.serial_manager.trigger_ble_scan()
+        if not sent:
+            return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
+        return {"ok": True, "detail": "SCAN command transmitted to ESP32-C6."}
+
+    # ------------------------------------------------------------------
     # Captive Portal Analyzer
     # ------------------------------------------------------------------
 
@@ -686,7 +616,7 @@ def create_app(
             )
             runtime.latest_portal_assessment = portal_assessment
 
-        report = _synthesize_combined_report(network_assessment, portal_assessment)
+        report = runtime.risk_engine.assess(network_assessment, portal_assessment)
         runtime.latest_combined_report = report
 
         record: Optional[AssessmentRecord] = None

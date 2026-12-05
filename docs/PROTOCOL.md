@@ -115,6 +115,29 @@ Send plain ASCII lines terminated by `\n` (trailing `\r` is stripped):
 
 ---
 
-## Reserved Extension: `esp32_c6_ble` (Phase 7)
+## ESP32-C6 Passive BLE Extension (`esp32_c6_ble`, Phase 7)
 
-The ESP32-C6 optional module will use its own independent USB Serial port at `115200` baud with `schema: "ghostscan.v1"` and `device: "esp32_c6_ble"`, reporting only aggregate/non-tracking BLE advertisement metadata (e.g., advertisement type, RSSI, advertised service UUIDs, and manufacturer company ID—no persistent device tracking or identity profiling).
+The optional ESP32-C6 module connects over its own independent USB Serial port at `115200` baud with `schema: "ghostscan.v1"` and `device: "esp32_c6_ble"`.
+
+### Privacy Guarantees
+- Strictly passive BLE scanning (`setActiveScan(false)`).
+- Never transmits BLE MAC addresses, personal device names (`local_name` is always `null`), or raw manufacturer payload bytes.
+- Only emits RSSI, advertisement type (`"PASSIVE_ADV"`), advertised service UUIDs (up to 4), and the 2-byte Bluetooth SIG company identifier (`"0xXXXX"` or `null`).
+
+### Outbound BLE Messages
+- `boot`, `status`, `ack`, `pong`, `error` (`BLE_SCAN_FAILED`, `BLE_NOT_INITIALIZED`, `CMD_TOO_LONG`): same envelope as `esp32_wifi` with `"device":"esp32_c6_ble"`.
+- `ble_scan_start`:
+  ```json
+  {"schema":"ghostscan.v1","device":"esp32_c6_ble","type":"ble_scan_start","scan_id":1,"passive":true,"uptime_ms":210}
+  ```
+- `ble_adv`:
+  ```json
+  {"schema":"ghostscan.v1","device":"esp32_c6_ble","type":"ble_adv","scan_id":1,"rssi":-68,"adv_type":"PASSIVE_ADV","service_uuids":["180A"],"manufacturer_id":"0x004C","local_name":null,"uptime_ms":1500}
+  ```
+- `ble_scan_end`:
+  ```json
+  {"schema":"ghostscan.v1","device":"esp32_c6_ble","type":"ble_scan_end","scan_id":1,"adv_count":6,"duration_ms":3005,"uptime_ms":3215}
+  ```
+
+### Inbound BLE Commands
+Supports `START`, `STOP`, `SCAN`, `INTERVAL:<ms>` (clamped `[3000, 60000]`), `STATUS`, and `PING`.

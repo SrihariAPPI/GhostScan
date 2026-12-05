@@ -55,15 +55,15 @@ Because Vercel serverless functions cannot access USB serial COM ports on a user
 GhostScan/
 ├── firmware/
 │   ├── esp32_wifi_scanner/       # ESP32 DevKit V1 passive Wi-Fi discovery firmware
-│   └── esp32_c6_ble_scanner/     # Optional ESP32-C6 passive BLE module (Phase 7)
+│   └── esp32_c6_ble_scanner/     # Optional ESP32-C6 passive BLE observation firmware
 ├── backend/
-│   ├── app/                      # FastAPI, serial_manager, wifi_analyzer, portal_analyzer, storage
+│   ├── app/                      # FastAPI, serial_manager, analyzers, risk_engine, storage
 │   ├── fixtures/                 # Safe offline HTML test fixtures (Scenarios A & C)
 │   └── requirements.txt
 ├── frontend/                     # React + TypeScript + Vite + Tailwind CSS workstation UI
 ├── docs/
 │   └── PROTOCOL.md               # ghostscan.v1 JSON Lines USB Serial protocol specification
-├── tests/                        # Pytest suites (66+ unit, serial, SSRF, and API tests)
+├── tests/                        # Pytest suites (unit, serial, SSRF, risk_engine, BLE, API)
 ├── .env.example
 ├── .gitignore
 ├── LICENSE
@@ -144,8 +144,9 @@ pio run --target upload
 pio device monitor --baud 115200
 ```
 
-### Using Arduino CLI (`esp32:esp32:esp32`)
-Stage `firmware/esp32_wifi_scanner/src/main.cpp` as `esp32_wifi_scanner.ino`, compile with `--fqbn esp32:esp32:esp32`, and upload to the verified COM port at `115200` baud.
+### Using Arduino CLI (`esp32:esp32:esp32` and `esp32:esp32:esp32c6`)
+- **ESP32 DevKit V1**: Stage `firmware/esp32_wifi_scanner/src/main.cpp` as `esp32_wifi_scanner.ino`, compile with `--fqbn esp32:esp32:esp32`, and upload to the verified COM port at `115200` baud.
+- **ESP32-C6 (Optional BLE)**: Stage `firmware/esp32_c6_ble_scanner/src/main.cpp` as `esp32_c6_ble_scanner.ino`, compile with `--fqbn esp32:esp32:esp32c6`, and upload to its verified COM port at `115200` baud.
 
 ---
 
@@ -156,8 +157,9 @@ Stage `firmware/esp32_wifi_scanner/src/main.cpp` as `esp32_wifi_scanner.ino`, co
 - `POST /api/serial/connect` & `POST /api/serial/disconnect` — Attach/detach `esp32_wifi` or `esp32_c6_ble` *(protected)*.
 - `POST /api/wifi/scan/start | stop | refresh | interval` — Control ESP32 scanning *(protected)*.
 - `GET /api/wifi/latest` — Latest scan snapshot and `WifiAnalyzer` findings.
+- `GET /api/ble/latest` & `POST /api/ble/scan/start | stop | refresh` — Optional ESP32-C6 passive BLE summary & controls *(mutations protected)*.
 - `GET /api/portal/fixtures` & `POST /api/portal/analyze` — Inspect authorized URLs or safe offline HTML fixtures.
-- `POST /api/assessment/run` — Generate 3-section (`NETWORK`, `PORTAL`, `OVERALL`) report and persist to SQLite.
+- `POST /api/assessment/run` — Generate 3-section (`NETWORK`, `PORTAL`, `OVERALL`) report via `RiskEngine` and persist to SQLite.
 - `GET/POST/PUT/DELETE /api/trusted-profiles` — Manage trusted network baselines *(mutations protected)*.
 - `GET /api/history/scans` & `GET /api/history/assessments` — Query stored SQLite history.
 - `GET /api/demo/scenarios`, `POST /api/demo/enable`, `POST /api/demo/disable` — Toggle controlled test scenarios.
@@ -189,6 +191,5 @@ Keep the Python FastAPI service running locally on the workstation with the ESP3
 ## 12. Known Limitations
 
 - **No Serverless USB Access**: Vercel cannot access local laptop USB serial ports; hardware discovery requires running `backend/app/main.py` locally.
-- **Hardware Verification Pending**: ESP32 DevKit V1 firmware compiles cleanly for `esp32:esp32:esp32`, but live serial capture has not yet been tested against physical hardware.
-- **ESP32-C6 BLE Firmware**: Optional Phase 7 module; backend serial schema and UI slot exist, while `firmware/esp32_c6_ble_scanner/` firmware is not yet implemented.
+- **Hardware Verification Pending**: Both ESP32 DevKit V1 (`esp32:esp32:esp32`) and ESP32-C6 (`esp32:esp32:esp32c6`) firmwares compile cleanly, but live serial capture has not yet been tested against physical hardware.
 - **Static Portal Inspection**: `portal_analyzer.py` inspects static HTML responses via `GET` only and does not execute client-side JavaScript or validate full TLS certificate chains.
