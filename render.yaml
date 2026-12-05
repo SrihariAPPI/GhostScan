@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ghostscan-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: GHOSTSCAN_DEPLOYMENT_MODE
+        value: cloud
+      # Render's filesystem is ephemeral; SQLite resets on restart/redeploy.
+      # Migrate to managed PostgreSQL/Supabase for durable cloud persistence.
+      - key: GHOSTSCAN_DB_PATH
+        value: /tmp/ghostscan.db
+      # Set to your exact deployed Vercel frontend origin(s), comma-separated:
+      - key: GHOSTSCAN_CORS_ORIGINS
+        sync: false
+      # Auto-generated strong token required for admin/profile/ingest mutations:
+      - key: GHOSTSCAN_ADMIN_TOKEN
+        generateValue: true

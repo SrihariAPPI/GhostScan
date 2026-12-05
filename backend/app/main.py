@@ -37,8 +37,19 @@ from .models import (
 from .portal_analyzer import PortalAnalyzer
 from .risk_engine import RiskEngine
 from .serial_manager import SerialManager
-from .storage import GhostScanStorage
+from .storage import GhostScanStorage, StorageBackend
 from .wifi_analyzer import WifiAnalyzer
+
+
+def _resolve_deployment_mode(explicit: Optional[Literal["local", "cloud"]]) -> Literal["local", "cloud"]:
+    if explicit in ("local", "cloud"):
+        return explicit
+    env_mode = os.environ.get("GHOSTSCAN_DEPLOYMENT_MODE", "").strip().lower()
+    if env_mode in ("local", "cloud"):
+        return env_mode  # type: ignore[return-value]
+    if os.environ.get("RENDER", "").strip().lower() == "true":
+        return "cloud"
+    return "local"
 
 
 def _utc_now_iso() -> str:
@@ -109,11 +120,12 @@ class AppRuntimeState:
 
     def __init__(
         self,
-        storage: GhostScanStorage,
+        storage: StorageBackend,
         serial_manager: SerialManager,
         wifi_analyzer: WifiAnalyzer,
         portal_analyzer: PortalAnalyzer,
         risk_engine: RiskEngine,
+        deployment_mode: Literal["local", "cloud"],
         owns_storage: bool,
         owns_serial: bool,
     ) -> None:
@@ -122,6 +134,7 @@ class AppRuntimeState:
         self.wifi_analyzer = wifi_analyzer
         self.portal_analyzer = portal_analyzer
         self.risk_engine = risk_engine
+        self.deployment_mode: Literal["local", "cloud"] = deployment_mode
         self.owns_storage = owns_storage
         self.owns_serial = owns_serial
 
@@ -181,14 +194,17 @@ class AppRuntimeState:
 
 
 def create_app(
-    storage: Optional[GhostScanStorage] = None,
+    storage: Optional[StorageBackend] = None,
     serial_manager: Optional[SerialManager] = None,
     portal_analyzer: Optional[PortalAnalyzer] = None,
     admin_token: Optional[str] = None,
+    deployment_mode: Optional[Literal["local", "cloud"]] = None,
+    cors_origins: Optional[list[str]] = None,
 ) -> FastAPI:
     """Create and wire the FastAPI GhostScan application."""
+    resolved_mode = _resolve_deployment_mode(deployment_mode)
     env_db_path = os.environ.get("GHOSTSCAN_DB_PATH", "").strip()
-    store = (
+    store: StorageBackend = (
         storage
         if storage is not None
         else (GhostScanStorage(env_db_path) if env_db_path else GhostScanStorage())
@@ -209,6 +225,7 @@ def create_app(
         wifi_analyzer=wifi_ana,
         portal_analyzer=portal_ana,
         risk_engine=risk_eng,
+        deployment_mode=resolved_mode,
         owns_storage=(storage is None),
         owns_serial=(serial_manager is None),
     )
@@ -298,15 +315,19 @@ def create_app(
         "http://127.0.0.1:4173",
     ]
     raw_cors = os.environ.get("GHOSTSCAN_CORS_ORIGINS", "").strip()
-    cors_origins = (
-        [item.strip() for item in raw_cors.split(",") if item.strip()]
-        if raw_cors
-        else default_origins
+    resolved_cors_origins = (
+        cors_origins
+        if cors_origins is not None
+        else (
+            [item.strip() for item in raw_cors.split(",") if item.strip()]
+            if raw_cors
+            else default_origins
+        )
     )
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cors_origins,
+        allow_origins=resolved_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -330,12 +351,38 @@ def create_app(
                 )
             return
 
+        if runtime.deployment_mode == "cloud":
+            raise HTTPException(
+                status_code=403,
+                detail="GHOSTSCAN_ADMIN_TOKEN must be configured for cloud administrative endpoints",
+            )
+
         client_host = request.client.host if request.client else ""
         if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
             raise HTTPException(
                 status_code=403,
                 detail="Remote hardware/admin access requires GHOSTSCAN_ADMIN_TOKEN",
             )
+
+    def _require_local_hardware_mode() -> None:
+        """Reject direct USB serial access when running in cloud deployment mode."""
+        if runtime.deployment_mode == "cloud":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "USB serial hardware access is disabled in cloud mode. Run GhostScan locally "
+                    "for direct ESP32 access or use the local hardware agent."
+                ),
+            )
+
+    @app.get("/")
+    def get_root() -> dict[str, Any]:
+        return {
+            "service": "GhostScan API",
+            "status": "ok",
+            "deployment_mode": runtime.deployment_mode,
+            "health": "/api/health",
+        }
 
     @app.get("/api/health")
     def get_health() -> dict[str, Any]:
@@ -345,6 +392,10 @@ def create_app(
         }
         return {
             "status": "ok",
+            "deployment_mode": runtime.deployment_mode,
+            "hardware_available": runtime.deployment_mode == "local",
+            "storage_backend": "sqlite",
+            "storage_ephemeral": runtime.deployment_mode == "cloud",
             "mode": runtime.mode,
             "active_demo_scenario": runtime.active_demo_scenario,
             "devices": devices,
@@ -358,11 +409,13 @@ def create_app(
         }
 
     # ------------------------------------------------------------------
-    # Serial Management
+    # Serial Management (Local Workstation Mode Only)
     # ------------------------------------------------------------------
 
     @app.get("/api/serial/ports", response_model=list[SerialPortInfo])
     def list_serial_ports() -> list[SerialPortInfo]:
+        if runtime.deployment_mode == "cloud":
+            return []
         return runtime.serial_manager.list_ports()
 
     @app.get("/api/serial/status")
@@ -372,7 +425,7 @@ def create_app(
     @app.post(
         "/api/serial/connect",
         response_model=DeviceConnectionState,
-        dependencies=[Depends(_require_hardware_access)],
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
     def connect_serial(req: SerialConnectRequest) -> DeviceConnectionState:
         try:
@@ -383,7 +436,7 @@ def create_app(
     @app.post(
         "/api/serial/disconnect",
         response_model=DeviceConnectionState,
-        dependencies=[Depends(_require_hardware_access)],
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
     )
     def disconnect_serial(req: SerialDisconnectRequest) -> DeviceConnectionState:
         return runtime.serial_manager.disconnect(req.role)
@@ -397,6 +450,12 @@ def create_app(
         if runtime.mode == "demo":
             runtime.reanalyze_current_snapshot()
             return {"ok": True, "mode": "demo", "detail": "Demo mode snapshot refreshed."}
+        if runtime.deployment_mode == "cloud":
+            return {
+                "ok": False,
+                "mode": "live",
+                "detail": "Cloud deployment cannot scan local wireless hardware. Run GhostScan locally or enable Demo Mode.",
+            }
         sent = runtime.serial_manager.start_wifi_scan()
         if not sent:
             return {
@@ -410,6 +469,12 @@ def create_app(
     async def stop_wifi_scan() -> dict[str, Any]:
         if runtime.mode == "demo":
             return {"ok": True, "mode": "demo", "detail": "Demo mode active (no hardware scan running)."}
+        if runtime.deployment_mode == "cloud":
+            return {
+                "ok": False,
+                "mode": "live",
+                "detail": "Cloud deployment has no local ESP32 hardware attached.",
+            }
         sent = runtime.serial_manager.stop_wifi_scan()
         if not sent:
             return {
@@ -443,6 +508,13 @@ def create_app(
             )
             return {"ok": True, "mode": "demo", "detail": "Demo mode analysis refreshed."}
 
+        if runtime.deployment_mode == "cloud":
+            return {
+                "ok": False,
+                "mode": "live",
+                "detail": "Cloud deployment cannot scan local wireless hardware. Run GhostScan locally or enable Demo Mode.",
+            }
+
         sent = runtime.serial_manager.trigger_wifi_scan()
         if not sent:
             return {
@@ -452,7 +524,10 @@ def create_app(
             }
         return {"ok": True, "mode": "live", "detail": "SCAN command transmitted to ESP32."}
 
-    @app.post("/api/wifi/scan/interval", dependencies=[Depends(_require_hardware_access)])
+    @app.post(
+        "/api/wifi/scan/interval",
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
+    )
     def set_scan_interval(req: ScanIntervalRequest) -> dict[str, Any]:
         sent = runtime.serial_manager.set_wifi_scan_interval(req.interval_ms)
         if not sent:
@@ -476,6 +551,38 @@ def create_app(
             "analysis": runtime.latest_analysis.model_dump() if runtime.latest_analysis else None,
         }
 
+    @app.post(
+        "/api/hardware/ingest/wifi",
+        dependencies=[Depends(_require_hardware_access)],
+    )
+    async def ingest_hardware_wifi_snapshot(snapshot: WifiScanSnapshot) -> dict[str, Any]:
+        """Protected endpoint allowing an authenticated local hardware agent to push real ESP32 scans."""
+        normalized = snapshot.model_copy(update={"source": "hardware"})
+        runtime.storage.save_scan_snapshot(normalized)
+        analysis = runtime.wifi_analyzer.analyze_snapshot(
+            normalized,
+            runtime.storage.list_trusted_profiles(),
+        )
+        if runtime.mode == "live":
+            runtime.latest_snapshot = normalized
+            runtime.latest_analysis = analysis
+            await runtime.ws_hub.broadcast(
+                {
+                    "event": "wifi_scan_update",
+                    "data": {
+                        "mode": runtime.mode,
+                        "snapshot": normalized.model_dump(),
+                        "analysis": analysis.model_dump(),
+                    },
+                }
+            )
+        return {
+            "ok": True,
+            "scan_id": normalized.scan_id,
+            "ap_count": normalized.ap_count,
+            "risk_counts": analysis.risk_counts,
+        }
+
     # ------------------------------------------------------------------
     # Optional ESP32-C6 BLE Observation Control & Telemetry
     # ------------------------------------------------------------------
@@ -491,21 +598,30 @@ def create_app(
             ),
         }
 
-    @app.post("/api/ble/scan/start", dependencies=[Depends(_require_hardware_access)])
+    @app.post(
+        "/api/ble/scan/start",
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
+    )
     def start_ble_scan() -> dict[str, Any]:
         sent = runtime.serial_manager.start_ble_scan()
         if not sent:
             return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
         return {"ok": True, "detail": "START command transmitted to ESP32-C6."}
 
-    @app.post("/api/ble/scan/stop", dependencies=[Depends(_require_hardware_access)])
+    @app.post(
+        "/api/ble/scan/stop",
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
+    )
     def stop_ble_scan() -> dict[str, Any]:
         sent = runtime.serial_manager.stop_ble_scan()
         if not sent:
             return {"ok": False, "detail": "ESP32-C6 BLE module is not connected."}
         return {"ok": True, "detail": "STOP command transmitted to ESP32-C6."}
 
-    @app.post("/api/ble/scan/refresh", dependencies=[Depends(_require_hardware_access)])
+    @app.post(
+        "/api/ble/scan/refresh",
+        dependencies=[Depends(_require_hardware_access), Depends(_require_local_hardware_mode)],
+    )
     def refresh_ble_scan() -> dict[str, Any]:
         sent = runtime.serial_manager.trigger_ble_scan()
         if not sent:

@@ -163,13 +163,29 @@ pio device monitor --baud 115200
 - `GET/POST/PUT/DELETE /api/trusted-profiles` — Manage trusted network baselines *(mutations protected)*.
 - `GET /api/history/scans` & `GET /api/history/assessments` — Query stored SQLite history.
 - `GET /api/demo/scenarios`, `POST /api/demo/enable`, `POST /api/demo/disable` — Toggle controlled test scenarios.
+- `POST /api/hardware/ingest/wifi` — Protected ingestion endpoint for an authenticated local hardware agent (`X-GhostScan-Token`).
 - `WS /ws/live` — Live state synchronization and scan update stream.
 
-**Remote Hardware Protection**: Hardware control and profile mutation endpoints allow loopback clients by default (`127.0.0.1`, `::1`). When `GHOSTSCAN_ADMIN_TOKEN` is set, clients must supply `X-GhostScan-Token: <token>` or `Authorization: Bearer <token>`.
+**Remote Hardware Protection**: Hardware control and profile mutation endpoints allow loopback clients by default (`127.0.0.1`, `::1`) in `local` mode. In `cloud` mode (`GHOSTSCAN_DEPLOYMENT_MODE=cloud` or `RENDER=true`), direct USB serial access is disabled (`403`) and administrative/ingest mutations fail closed unless `GHOSTSCAN_ADMIN_TOKEN` is configured and supplied via `X-GhostScan-Token` or `Authorization: Bearer <token>`.
 
 ---
 
 ## 11. Deployment Instructions
+
+### Backend (Render Web Service)
+A [`render.yaml`](render.yaml) Blueprint is included at the repository root:
+1. Connect `https://github.com/SrihariAPPI/GhostScan` in Render (**New → Web Service** or **Blueprint**).
+2. Configure:
+   - **Root Directory**: `backend`
+   - **Runtime**: `Python 3`
+   - **Build Command**: `pip install -r requirements.txt`
+   - **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+   - **Health Check Path**: `/api/health`
+3. Set Render environment variables:
+   - `GHOSTSCAN_DEPLOYMENT_MODE=cloud`
+   - `GHOSTSCAN_DB_PATH=/tmp/ghostscan.db`
+   - `GHOSTSCAN_CORS_ORIGINS=https://<your-vercel-app>.vercel.app`
+   - `GHOSTSCAN_ADMIN_TOKEN=<strong-random-secret>`
 
 ### Frontend (Vercel)
 1. Import `https://github.com/SrihariAPPI/GhostScan` into Vercel (or deploy via `vercel --prod` from `frontend/`).
@@ -178,18 +194,25 @@ pio device monitor --baud 115200
    - **Framework Preset**: `Vite`
    - **Build Command**: `npm run build`
    - **Output Directory**: `dist`
-3. Optional public environment variables:
-   - `VITE_API_BASE_URL` — Leave empty for standalone Demo Mode on Vercel, or set to a reachable local/tunneled GhostScan backend URL.
-   - `VITE_WS_BASE_URL` — Optional explicit WebSocket base URL (`wss://...`).
+3. Public environment variables in Vercel:
+   - `VITE_API_BASE_URL=https://<your-render-service>.onrender.com` (or leave empty for standalone Demo Mode)
+   - `VITE_WS_BASE_URL=wss://<your-render-service>.onrender.com` *(optional; derived automatically from `VITE_API_BASE_URL` if omitted)*
    - **Never** place secrets or `GHOSTSCAN_ADMIN_TOKEN` in `VITE_*` variables.
 
-### Local Hardware Backend
-Keep the Python FastAPI service running locally on the workstation with the ESP32 boards attached over USB. If connecting a Vercel frontend to your local backend, set `GHOSTSCAN_CORS_ORIGINS=https://<your-vercel-domain>` and `GHOSTSCAN_ADMIN_TOKEN=<strong-random-token>`, then enter the token in **Settings → Local Backend Access Token (Session Only)**.
+### Local Hardware Execution & Optional Cloud Bridge
+- **Direct Local Mode (Recommended for USB ESP32 scanning)**: Run `uvicorn app.main:app --host 127.0.0.1 --port 8000` inside `backend/` with `GHOSTSCAN_DEPLOYMENT_MODE=local`.
+- **Optional Local Hardware Agent → Render Cloud**: Keep USB serial local and forward real ESP32 scans to Render over HTTPS:
+  ```powershell
+  cd backend
+  $env:GHOSTSCAN_ADMIN_TOKEN="<your-render-admin-token>"
+  python hardware_agent.py --port COM4 --api-url https://<your-render-service>.onrender.com
+  ```
 
 ---
 
 ## 12. Known Limitations
 
-- **No Serverless USB Access**: Vercel cannot access local laptop USB serial ports; hardware discovery requires running `backend/app/main.py` locally.
+- **No Cloud USB Access**: Neither Vercel nor Render can access local laptop USB serial ports; physical ESP32 scanning runs locally via `backend/app/main.py` or `backend/hardware_agent.py`.
+- **Ephemeral Render Filesystem**: SQLite stored at `/tmp/ghostscan.db` on Render resets on service restarts or redeploys. `StorageBackend` in `backend/app/storage.py` prepares the codebase for future PostgreSQL/Supabase persistence.
 - **Hardware Verification Pending**: Both ESP32 DevKit V1 (`esp32:esp32:esp32`) and ESP32-C6 (`esp32:esp32:esp32c6`) firmwares compile cleanly, but live serial capture has not yet been tested against physical hardware.
 - **Static Portal Inspection**: `portal_analyzer.py` inspects static HTML responses via `GET` only and does not execute client-side JavaScript or validate full TLS certificate chains.

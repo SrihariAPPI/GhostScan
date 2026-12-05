@@ -55,7 +55,7 @@ function buildApiUrl(path: string): string {
 
 function buildWsUrl(): string {
   if (RAW_WS_BASE) {
-    return `${RAW_WS_BASE}/ws/live`;
+    return RAW_WS_BASE.endsWith("/ws/live") ? RAW_WS_BASE : `${RAW_WS_BASE}/ws/live`;
   }
   if (RAW_API_BASE) {
     const wsOrigin = RAW_API_BASE.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
@@ -63,6 +63,30 @@ function buildWsUrl(): string {
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/ws/live`;
+}
+
+function isNetworkUnavailableError(err: unknown): boolean {
+  if (err instanceof TypeError) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /^HTTP (502|503|504)$/.test(err.message);
+  }
+  return false;
+}
+
+async function withOfflineFallback<T>(remoteCall: () => Promise<T>, fallback: () => T): Promise<T> {
+  if (isStandaloneStaticMode()) {
+    return fallback();
+  }
+  try {
+    return await remoteCall();
+  } catch (err) {
+    if (isNetworkUnavailableError(err)) {
+      return fallback();
+    }
+    throw err;
+  }
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -185,22 +209,32 @@ export const api = {
       : requestJson<WifiLatestResponse>("/api/wifi/latest"),
 
   listPortalFixtures: async (): Promise<SafeFixtureInfo[]> =>
-    isStandaloneStaticMode()
-      ? standaloneDemo.listPortalFixtures()
-      : requestJson<SafeFixtureInfo[]>("/api/portal/fixtures"),
+    withOfflineFallback(
+      () => requestJson<SafeFixtureInfo[]>("/api/portal/fixtures"),
+      () => standaloneDemo.listPortalFixtures(),
+    ),
 
   analyzePortal: async (payload: {
     url: string;
     official_domain?: string | null;
     html?: string | null;
     fixture_name?: string | null;
-  }): Promise<PortalAssessment> =>
-    isStandaloneStaticMode()
-      ? standaloneDemo.analyzePortal(payload)
-      : requestJson<PortalAssessment>("/api/portal/analyze", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        }),
+  }): Promise<PortalAssessment> => {
+    if (isStandaloneStaticMode()) {
+      return standaloneDemo.analyzePortal(payload);
+    }
+    try {
+      return await requestJson<PortalAssessment>("/api/portal/analyze", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if ((payload.fixture_name || payload.html) && isNetworkUnavailableError(err)) {
+        return standaloneDemo.analyzePortal(payload);
+      }
+      throw err;
+    }
+  },
 
   runAssessment: async (payload: {
     bssid?: string | null;
@@ -263,14 +297,15 @@ export const api = {
       : requestJson<AssessmentRecord[]>(`/api/history/assessments?limit=${limit}`),
 
   listDemoScenarios: async (): Promise<DemoScenarioInfo[]> =>
-    isStandaloneStaticMode()
-      ? standaloneDemo.listDemoScenarios()
-      : requestJson<DemoScenarioInfo[]>("/api/demo/scenarios"),
+    withOfflineFallback(
+      () => requestJson<DemoScenarioInfo[]>("/api/demo/scenarios"),
+      () => standaloneDemo.listDemoScenarios(),
+    ),
 
   enableDemoMode: async (scenario: DemoScenarioInfo["id"]) =>
-    isStandaloneStaticMode()
-      ? standaloneDemo.enableDemoMode(scenario)
-      : requestJson<{
+    withOfflineFallback(
+      () =>
+        requestJson<{
           mode: "demo";
           scenario: DemoScenarioInfo;
           snapshot: WifiScanSnapshot;
@@ -280,16 +315,20 @@ export const api = {
           method: "POST",
           body: JSON.stringify({ scenario }),
         }),
+      () => standaloneDemo.enableDemoMode(scenario),
+    ),
 
   disableDemoMode: async () =>
-    isStandaloneStaticMode()
-      ? standaloneDemo.disableDemoMode()
-      : requestJson<{
+    withOfflineFallback(
+      () =>
+        requestJson<{
           mode: "live";
           active_demo_scenario: null;
           snapshot: WifiScanSnapshot | null;
           analysis: WifiLatestResponse["analysis"];
         }>("/api/demo/disable", { method: "POST" }),
+      () => standaloneDemo.disableDemoMode(),
+    ),
 };
 
 export function createLiveSocket(

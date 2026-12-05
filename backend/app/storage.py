@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Protocol, Union, runtime_checkable
 
 from .models import (
     AssessmentRecord,
@@ -19,6 +19,35 @@ from .models import (
 )
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "ghostscan.db"
+
+
+@runtime_checkable
+class StorageBackend(Protocol):
+    """Storage protocol enabling SQLite locally and future PostgreSQL/Supabase adapters."""
+
+    def create_trusted_profile(self, profile: TrustedProfileCreate) -> TrustedProfile: ...
+    def list_trusted_profiles(self) -> list[TrustedProfile]: ...
+    def get_trusted_profile(self, profile_id: int) -> Optional[TrustedProfile]: ...
+    def update_trusted_profile(
+        self,
+        profile_id: int,
+        profile: TrustedProfileCreate,
+    ) -> Optional[TrustedProfile]: ...
+    def delete_trusted_profile(self, profile_id: int) -> bool: ...
+    def save_scan_snapshot(self, snapshot: WifiScanSnapshot) -> int: ...
+    def list_scan_history(self, limit: int = 50) -> list[WifiScanSnapshot]: ...
+    def save_assessment(
+        self,
+        target_ssid: Optional[str],
+        target_bssid: Optional[str],
+        portal_url: Optional[str],
+        overall_risk: RiskLevel,
+        summary: str,
+        report: dict[str, Any],
+    ) -> AssessmentRecord: ...
+    def list_assessments(self, limit: int = 50) -> list[AssessmentRecord]: ...
+    def get_assessment(self, assessment_id: int) -> Optional[AssessmentRecord]: ...
+    def close(self) -> None: ...
 
 
 def _utc_now_iso() -> str:
